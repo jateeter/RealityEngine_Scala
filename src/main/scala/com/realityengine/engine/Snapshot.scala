@@ -20,8 +20,16 @@ object Snapshot {
   import Kline._
 
   final case class Op(machine: String, region: RegionMapping, values: Vector[Double])
-  final case class Retained(step: Long, lamport: Long, isre: TrajectoryEntry, osre: TrajectoryEntry,
+  /** A retained step. Its clock is the instance that committed it and its
+    * lamport (RealityEngine_CI#904). */
+  final case class Retained(step: Long, instance: String, lamport: Long, isre: TrajectoryEntry, osre: TrajectoryEntry,
                             ops: Seq[Op], after: List[Active])
+
+  /** What a restore re-established (#904): until the next step a capture
+    * returns it, so restore then capture is an identity. Its clocks keep the
+    * instance that committed those steps, which on a sandbox replica is the
+    * source, never the replica. */
+  final case class RestorePoint(kline: Json, arbitration: Json)
 
   def allActives(machines: Iterable[Machine]): List[Active] = machines.toList.flatMap(activesOf)
 
@@ -29,15 +37,22 @@ object Snapshot {
     private var base: List[Active] = Nil
     private var baseSet = false
     private val steps = mutable.ArrayBuffer.empty[Retained]
+    private var restorePoint: Option[RestorePoint] = None
 
-    def onReset(): Unit = { base = Nil; baseSet = false; steps.clear() }
-    def restore(b: List[Active]): Unit = { base = b; baseSet = true; steps.clear() }
-    def onStep(step: Long, lamport: Long, isre: TrajectoryEntry, osre: TrajectoryEntry, sim: SimulationStep,
-               machines: Iterable[Machine], limit: Int): Unit = {
+    def onReset(): Unit = { base = Nil; baseSet = false; steps.clear(); restorePoint = None }
+    /** Any restore: nothing retained, `live` is the next step's base, and the
+      * restored K-line is the restore point until that step. */
+    def restore(live: List[Active], kline: Json, arbitration: Json): Unit = {
+      base = live; baseSet = true; steps.clear(); restorePoint = Some(RestorePoint(kline, arbitration))
+    }
+    def restored: Option[RestorePoint] = restorePoint
+    def onStep(step: Long, instance: String, lamport: Long, isre: TrajectoryEntry, osre: TrajectoryEntry,
+               sim: SimulationStep, machines: Iterable[Machine], limit: Int): Unit = {
+      restorePoint = None
       // The reset hook runs before the machines reset, so the base is taken at
       // the first step after it: every machine at its initial events.
       if (steps.isEmpty && !baseSet) { base = machines.toList.flatMap(initialActivesOf); baseSet = true }
-      steps += Retained(step, lamport, isre, osre,
+      steps += Retained(step, instance, lamport, isre, osre,
         sim.mergeBatch.map(op => Op(op.machineName, op.region, op.values.toVector)), allActives(machines))
       while (steps.size > math.max(1, limit)) { base = steps.head.after; steps.remove(0) }
     }
@@ -47,13 +62,43 @@ object Snapshot {
       at(step - 1).map(_.after).orElse(if (steps.isEmpty || steps.head.step == step) Some(base) else None)
   }
 
-  final case class Request(scope: Option[Set[String]], from: Option[Long], to: Option[Long], instance: String,
+  /** `scopeGiven`: the request named its scope ("corpus" or a list). */
+  final case class Request(scope: Option[Set[String]], from: Option[Long], to: Option[Long], scopeGiven: Boolean,
                            fingerprint: String, machineCount: Int, controls: Json, machineControls: Json,
                            machineOverrides: Json, arbitration: Json, machines: Iterable[Machine])
 
   private def err(status: Int, message: String) = Left((status, Json.obj("error" -> Json.fromString(message))))
 
+  private def bodyOf(q: Request, kline: Json, arbitration: Json): Json = {
+    val body = Json.obj(
+      "format" -> Json.fromString("re-snapshot/1"),
+      "corpus" -> Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"),
+        "fingerprint" -> Json.fromString(q.fingerprint), "machines" -> Json.fromInt(q.machineCount)),
+      "controls" -> q.controls, "machineControls" -> q.machineControls, "machineOverrides" -> q.machineOverrides,
+      "kline" -> kline,
+      "arbitration" -> arbitration)
+    body.mapObject(_.add("digest", Json.fromString(digest(body))))
+  }
+
+  /** Right after a restore (#904): the restored K-line, when the request asks
+    * for its scope and span or leaves them out. */
+  private def captureRestored(rp: RestorePoint, q: Request): Either[(Int, Json), Json] = {
+    val c = rp.kline.hcursor
+    val restoredScope = c.get[List[String]]("scope").toOption.map(_.toSet)
+    val sameScope = q.scope match {
+      case Some(s) => restoredScope.contains(s)
+      case None => !q.scopeGiven || restoredScope.isEmpty
+    }
+    val span = c.downField("span")
+    val same = sameScope &&
+      q.from.forall(f => span.get[Long]("from").toOption.contains(f)) &&
+      q.to.forall(t => span.get[Long]("to").toOption.contains(t))
+    if (!same) err(410, "no step is retained since the restore; only the restored snapshot is capturable")
+    else Right(bodyOf(q, rp.kline, rp.arbitration))
+  }
+
   def capture(r: Retention, q: Request): Either[(Int, Json), Json] = {
+    if (r.newest.isEmpty) r.restored.foreach(rp => return captureRestored(rp, q))
     val newest = r.newest.getOrElse(return err(410, "no step is retained"))
     val to = q.to.orElse(q.from).getOrElse(newest)
     val from = q.from.getOrElse(to)
@@ -72,7 +117,7 @@ object Snapshot {
     } yield c).distinct.sorted
 
     def scoped(list: List[Active]) = q.scope.fold(list)(s => list.filter(a => s.contains(a.machine)))
-    def clock(s: Retained) = Json.obj("instance" -> Json.fromString(q.instance), "lamport" -> Json.fromLong(s.lamport),
+    def clock(s: Retained) = Json.obj("instance" -> Json.fromString(s.instance), "lamport" -> Json.fromLong(s.lamport),
                                       "step" -> Json.fromLong(s.step))
     val none = Seq(RegionMapping(0, 0))
     val pairs = (from to to).map { k =>
@@ -89,12 +134,7 @@ object Snapshot {
           "region" -> Json.obj("offset" -> Json.fromInt(op.region.offset), "length" -> Json.fromInt(op.region.length)),
           "values" -> Json.arr(op.values.map(Json.fromDoubleOrNull): _*))): _*))
     }
-    val body = Json.obj(
-      "format" -> Json.fromString("re-snapshot/1"),
-      "corpus" -> Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"),
-        "fingerprint" -> Json.fromString(q.fingerprint), "machines" -> Json.fromInt(q.machineCount)),
-      "controls" -> q.controls, "machineControls" -> q.machineControls, "machineOverrides" -> q.machineOverrides,
-      "kline" -> Json.obj(
+    Right(bodyOf(q, Json.obj(
         "scope" -> q.scope.fold(Json.fromString("corpus"))(s => Json.arr(s.toSeq.sorted(byBytes).map(Json.fromString): _*)),
         "span" -> Json.obj("from" -> Json.fromLong(from), "to" -> Json.fromLong(to)),
         "clocks" -> Json.obj("from" -> clock(r.at(from).get), "to" -> clock(r.at(to).get)),
@@ -102,8 +142,7 @@ object Snapshot {
         "pairs" -> Json.arr(pairs: _*),
         "activeAfter" -> activesJson(scoped(r.at(to).get.after)),
         "sharedCells" -> Json.arr(shared.map(Json.fromInt): _*)),
-      "arbitration" -> q.arbitration)
-    Right(body.mapObject(_.add("digest", Json.fromString(digest(body)))))
+      q.arbitration))
   }
 
   /** sha256:<hex> over the body without digest and the clocks' instance and lamport. */

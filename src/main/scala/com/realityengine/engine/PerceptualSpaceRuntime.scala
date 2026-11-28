@@ -371,11 +371,12 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
 
   def currentCorpusFingerprint: String = stepLock.synchronized { refreshCorpusFacts(); corpusFingerprint }
 
-  def captureSnapshot(scope: Option[Set[String]], from: Option[Long], to: Option[Long], controls: Json,
-                      machineControls: Json, overrides: Json, arbitration: Json): Either[(Int, Json), Json] =
+  def captureSnapshot(scope: Option[Set[String]], scopeGiven: Boolean, from: Option[Long], to: Option[Long],
+                      controls: Json, machineControls: Json, overrides: Json,
+                      arbitration: Json): Either[(Int, Json), Json] =
     stepLock.synchronized {
       refreshCorpusFacts()
-      Snapshot.capture(snapshotRetention, Snapshot.Request(scope, from, to, clock.instance, corpusFingerprint,
+      Snapshot.capture(snapshotRetention, Snapshot.Request(scope, from, to, scopeGiven, corpusFingerprint,
         machines.size, controls, machineControls, overrides, arbitration, machines.values))
     }
 
@@ -405,6 +406,10 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       ev.setActive()
       if (a.justMatched) ev.setWasJustMatched()
     }
+    // Any restore is a retention boundary (#904): the next step starts from the
+    // live list, and until it the restored snapshot is what a capture returns.
+    snapshotRetention.restore(Snapshot.allActives(machines.values), kl.focus.getOrElse(Json.Null),
+      snap.hcursor.downField("arbitration").focus.getOrElse(Json.Null))
     if (corpus) {
       def entry(j: Json): TrajectoryEntry = {
         val c = j.hcursor
@@ -420,7 +425,6 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       immediateStepCount = (to + 1).toInt
       lastArbitration = Nil
       arbitrationSteps = arbitrationSteps.empty
-      snapshotRetention.restore(after)
       completedStep = to
       stepLock.notifyAll()
     }
@@ -916,7 +920,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     captureKlines(step, tick._2, sim, isre, osre)
     // Snapshot retention (#287): every retained step's active list,
     // contributions and clock, whether or not K-line capture is on.
-    snapshotRetention.onStep(step, tick._1, isre, osre, sim, machines.values, snapshotLimit)
+    snapshotRetention.onStep(step, clock.instance, tick._1, isre, osre, sim, machines.values, snapshotLimit)
     tickStepPhase(3)                                    // B4: pair committed
     // The pair is committed: the step's completion point (#375).
     completedStep = step

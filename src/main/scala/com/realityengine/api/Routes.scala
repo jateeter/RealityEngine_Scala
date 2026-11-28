@@ -724,6 +724,7 @@ class Routes(
     }
     scope.getOrElse(Set.empty).find(n => !names.contains(n)).foreach(n =>
       return StatusCodes.UnprocessableEntity -> err(s"no machine $n"))
+    val scopeGiven = c.downField("scope").focus.exists(j => j.isArray || j.asString.contains("corpus"))
     def step(k: String): Either[Unit, Option[Long]] = c.downField(k).focus match {
       case None => Right(None)
       case Some(j) if j.isNull => Right(None)
@@ -735,7 +736,7 @@ class Routes(
     }
     val to_ = to.orElse(from).getOrElse(spaceRuntime.snapshotNewestStep)
     val (controls, machineControls, overrides, arbitration) = snapshotParts(from.getOrElse(to_), to_)
-    spaceRuntime.captureSnapshot(scope, from, to, controls, machineControls, overrides, arbitration) match {
+    spaceRuntime.captureSnapshot(scope, scopeGiven, from, to, controls, machineControls, overrides, arbitration) match {
       case Left((status, e)) => StatusCode.int2StatusCode(status) -> e
       case Right(snap) =>
         val id = com.realityengine.engine.Snapshot.idOf(snap)
