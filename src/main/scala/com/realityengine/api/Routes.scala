@@ -555,6 +555,35 @@ class Routes(
     complete(StatusCodes.Conflict -> Json.obj("error" -> Json.fromString(
       "a clone changes only through POST /api/engine/recycle/machine/:cloneId")))
 
+  /** The replica clone (SURFACE_SPEC "Replica clone: no asset, no envelope";
+    * RealityEngine_CI#935): the machine cloned for another instance, a sandbox
+    * replica. Nothing is registered, allocated or counted, and no cloneable
+    * gate applies. The answer is the declared form exactly as the corpus
+    * fingerprint hashes it (PerceptualSpaceRuntime.refreshCorpusFacts), with
+    * its line hash. */
+  private def replicaClone(machineId: String): Route =
+    engine.getMachine(machineId) match {
+      case None => complete(StatusCodes.NotFound -> Json.obj("error" -> Json.fromString("Machine not found")))
+      case Some(m) =>
+        val declared = if (m.declared.isObject) m.declared else Json.obj("name" -> Json.fromString(m.name))
+        val asset = m.cloneOf.map { template =>
+          Json.obj(
+            "assetId"    -> Json.fromString(m.assetId.getOrElse("")),
+            "envelopeId" -> Json.fromString(m.envelopeId.getOrElse("")),
+            "cloneOf"    -> Json.fromString(template),
+            "cloneId"    -> Json.fromString(machineId)
+          ).deepMerge(cloneSpace.byId(machineId).fold(Json.obj())(c => Json.obj("generation" -> Json.fromLong(c.generation))))
+        }
+        complete(Json.obj(
+          "replica"        -> Json.True,
+          "machineId"      -> Json.fromString(machineId),
+          "engineInstance" -> (if (engineInstance.isEmpty) Json.Null else Json.fromString(engineInstance)),
+          "name"           -> Json.fromString(m.name),
+          "sha256"         -> Json.fromString(Kline.sha256Hex(Kline.jcs(declared))),
+          "declared"       -> declared
+        ).deepMerge(asset.fold(Json.obj())(a => Json.obj("asset" -> a))))
+    }
+
   private def cloneMachine(machineId: String, asset: String, envelope: String): Route = {
     def refuse(status: StatusCode, message: String, extra: (String, Json)*): Route =
       complete(status -> Json.obj(("error" -> Json.fromString(message)) +: extra: _*))
@@ -1618,7 +1647,10 @@ class Routes(
               parameters("asset".?, "envelope".?) { (asset, envelope) =>
                 (asset.filter(_.nonEmpty), envelope.filter(_.nonEmpty)) match {
                   case (Some(a), Some(e)) => cloneLock.synchronized { cloneMachine(machineId, a, e) }
-                  case _ => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("asset and envelope are required")))
+                  // Neither driver: a replica clone (CI#935).
+                  case (None, None) => cloneLock.synchronized { replicaClone(machineId) }
+                  case _ => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString(
+                    "asset and envelope go together: give both, or neither for a replica clone")))
                 }
               }
             } },
