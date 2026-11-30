@@ -164,6 +164,40 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     r.records.length shouldBe 1
   }
 
+
+  "Flow windows" should "close quiescent with and without an episode, and window with a continuation" in {
+    val flow = machineAt("Flow", 0, 2, 2, 1, "flow-seq", Seq(ev("f1", Seq(1, 1), true, Seq("f2")), ev("f2", Seq(1, 0), false, Nil, Seq(1))))
+    val r = new Rig(Seq(flow))
+    r.tracker.flowCapture = true
+    r.step(0 -> 1); (1 to 4).foreach(_ => r.step())
+    r.step(0 -> 1, 1 -> 1); r.step(0 -> 1); (1 to 4).foreach(_ => r.step())
+    val a = find(r.records, "Flow", "quiescent", 0).get
+    at(a, "kind") shouldBe Json.fromString("flow")
+    at(a, "focal", "sequence") shouldBe Json.Null
+    at(a, "close", "step") shouldBe Json.fromLong(4)
+    at(a, "episodes") shouldBe Json.arr()
+    at(a, "window", "quietSteps") shouldBe Json.fromInt(3)
+    Kline.jcs(at(a, "interest")) shouldBe """{"isre":[[0,4],[1,1]],"osre":[[0,5]],"rest":null}"""
+    val b = find(r.records, "Flow", "quiescent", 5).get
+    val e = find(r.records, "Flow", "completed", 5).get
+    at(b, "close", "step") shouldBe Json.fromLong(10)
+    at(b, "episodes") shouldBe Json.arr(at(e, "id"))
+    runs(b) shouldBe Seq("f1@5", "f2@6")
+    at(b.hcursor.downField("path").downArray.focus.get, "sequence") shouldBe Json.fromString("flow-seq")
+    at(b, "interest", "rest") shouldBe Json.fromLong(4)
+
+    val w2 = new Rig(Seq(flow))
+    w2.tracker.flowCapture = true; w2.tracker.maxSpan = 2
+    w2.step(0 -> 1); w2.step(1 -> 1); w2.step(0 -> 1)
+    w2.tracker.flowCapture = false
+    (1 to 4).foreach(_ => w2.step())
+    val w = find(w2.records, "Flow", "windowed", 0).get
+    val c = findReason(w2.records, "Flow", "continuation", 2).get
+    at(c, "continues") shouldBe at(w, "id")
+    at(c, "kind") shouldBe Json.fromString("flow")
+    Kline.jcs(at(c, "activeBefore")) shouldBe Kline.jcs(at(w, "activeAfter"))
+  }
+
   "A machine whose CESs are not disjoint" should "be refused, naming the event" in {
     val e = intercept[com.realityengine.services.NotDisjoint] {
       MachineLoader.loadFromJson(s"""{"version":"1.0.0","machine":{"name":"ND","perceptualMapping":{"input":{"offset":0,"length":1},"output":{"offset":1,"length":1}},"sequences":[{"id":"one","events":[${ev("x", Seq(1), true, Seq("y"))}]},{"id":"two","events":[${ev("y", Seq(1), true, Nil, Seq(1))}]}]}}""")

@@ -921,6 +921,32 @@ class Routes(
           spaceRuntime.setKlineMaxSpan(256)
           controlJson("klineMaxSpan", "engine", Json.fromInt(256), Json.fromInt(256))
         }),
+      // Phase 2, flow windows (SURFACE_SPEC "Flow windows"): new flow K-lines,
+      // and the quiet steps that close one; both apply at open.
+      EngineControl("klineFlowCapture", "engine",
+        () => controlJson("klineFlowCapture", "engine", Json.fromBoolean(spaceRuntime.klineFlowCapture), Json.False),
+        body => body.hcursor.get[Boolean]("value").toOption match {
+          case Some(v) =>
+            spaceRuntime.setKlineFlowCapture(v)
+            Right(controlJson("klineFlowCapture", "engine", Json.fromBoolean(v), Json.False))
+          case None => Left(ControlRefusal("klineFlowCapture requires a boolean `value`", StatusCodes.BadRequest))
+        },
+        () => {
+          spaceRuntime.setKlineFlowCapture(false)
+          controlJson("klineFlowCapture", "engine", Json.False, Json.False)
+        }),
+      EngineControl("klineQuietSteps", "engine",
+        () => controlJson("klineQuietSteps", "engine", Json.fromInt(spaceRuntime.klineQuietSteps), Json.fromInt(3)),
+        body => body.hcursor.get[Int]("value").toOption match {
+          case Some(v) if v >= 1 && v <= 1024 =>
+            spaceRuntime.setKlineQuietSteps(v)
+            Right(controlJson("klineQuietSteps", "engine", Json.fromInt(v), Json.fromInt(3)))
+          case _ => Left(ControlRefusal("klineQuietSteps requires a whole-number `value` in [1, 1024]", StatusCodes.BadRequest))
+        },
+        () => {
+          spaceRuntime.setKlineQuietSteps(3)
+          controlJson("klineQuietSteps", "engine", Json.fromInt(3), Json.fromInt(3))
+        }),
       EngineControl("klineStoreMaxBytes", "engine",
         () => controlJson("klineStoreMaxBytes", "engine", Json.fromLong(spaceRuntime.klineStoreMaxBytes), Json.fromLong(2147483648L)),
         body => body.hcursor.get[Long]("value").toOption match {

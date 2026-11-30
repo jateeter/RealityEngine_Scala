@@ -268,6 +268,10 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   def klineFeedbackHops: Int = stepLock.synchronized(klines.feedbackHops)
   def klineMaxSpan: Int = stepLock.synchronized(klines.maxSpan)
   def setKlineMaxSpan(v: Int): Unit = stepLock.synchronized { klines.maxSpan = v }
+  def klineFlowCapture: Boolean = stepLock.synchronized(klines.flowCapture)
+  def setKlineFlowCapture(v: Boolean): Unit = stepLock.synchronized { klines.flowCapture = v }
+  def klineQuietSteps: Int = stepLock.synchronized(klines.quietSteps)
+  def setKlineQuietSteps(v: Int): Unit = stepLock.synchronized { klines.quietSteps = v }
   def setKlineFeedbackHops(v: Int): Unit = stepLock.synchronized { klines.feedbackHops = v }
   def klineStoreMaxBytes: Long = stepLock.synchronized(klines.storeMaxBytes)
   def setKlineStoreMaxBytes(v: Long): Unit = stepLock.synchronized { klines.storeMaxBytes = v; klines.store.refreshWarnings(v) }
