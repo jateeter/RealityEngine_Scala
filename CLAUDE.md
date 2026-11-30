@@ -152,17 +152,25 @@ step completion point (`recordTrajectory`, after the commit tick and
 arbitration retention) by the same algorithm as RealityEngine_CPP
 `src/kline.cpp` and RealityEngine_LSP `src/kline.lisp`: the tracker reads each
 committed step's sequence results and the machines' active events, never
-re-deriving the transition rule, and appends closed K-lines (`re-kline/1`) and
+re-deriving the transition rule, and appends closed K-lines (`re-kline/2`, SURFACE_SPEC "Windows" phase 1 and its
+"Readings that pin the rules", RealityEngine_CI#911) and
 `sustain-end` events to `<INSTANCE_KLINE_DIR>/<uuid>/` (default the clock dir's
 sibling `klines/`), forced to disk before the completion is published, with
 `open.json` checkpointed. The fingerprint hashes each machine's `declared` form
 (JCS with `CanonicalJson.formatDouble`, `MessageDigest` SHA-256). The
 controls `klineCapture` (default `false` until the PE half lands; owner,
-2026-11-26), `klineFeedbackHops` and `klineStoreMaxBytes` are on
+2026-11-26), `klineFeedbackHops`, `klineMaxSpan` (default 256, in [1, 65536],
+applied at open) and `klineStoreMaxBytes` are on
 `/api/engine/config`, as on C++ and LSP; `RE_KLINE_CAPTURE=1` sets capture's
 initial value. Off leaves the store untouched; on closes what the checkpoint
 holds first (`startCapture`). `KlineSpec` covers the
-boundaries and the store.
+boundaries and the store, and each window rule, the same cases as C++ and LSP:
+the interest histogram, a dwell run, a loop with re-entry into an initial event,
+an `entry` after capture starts mid-drive (`setBaseline`, also called after a
+restore), `windowed` and its continuation, an RS1 -> RS2 chain with `fed-back`
+and `feedback`, a self-feeding run, CES disjointness and a `re-kline-bundle/2`
+export. `MachineLoader` throws `NotDisjoint` for a machine whose CESs are not
+disjoint: boot skips it, and the POST routes answer 422.
 
 The PE half (`perception-engine/.../isre/Isre.scala`, CI#603) records one
 `re-isre-composition/1` per completed push into `<INSTANCE_ISRE_DIR>/<pe_uuid>/`

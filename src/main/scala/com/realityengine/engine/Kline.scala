@@ -146,6 +146,41 @@ object Kline {
       "cells" -> Json.arr(Json.fromInt(region.offset), Json.fromInt(region.offset + region.length - 1)))
   }
 
+  private def pairKey(p: Json): String = jcs(p.mapObject { o =>
+    val x = o.remove("stepNumber").remove("repeat")
+    Seq("isre", "osre").foldLeft(x)((acc, side) => acc(side).map(v => acc.add(side, v.mapObject(_.remove("stepNumber")))).getOrElse(acc))
+  })
+
+  /** Reading 7: the record's path and pairs with each run folded into its first
+    * step, `repeat` counting the further identical steps. */
+  def foldRuns(record: Json): Json = {
+    val path = record.hcursor.downField("path").as[Vector[Json]].getOrElse(Vector.empty).map(_.mapObject(_.remove("repeat")))
+    val groups = mutable.TreeMap.empty[Long, Vector[Json]]
+    path.foreach(e => { val s = num(e, "step"); groups(s) = groups.getOrElse(s, Vector.empty) :+ e })
+    def groupKey(step: Long) = jcs(Json.arr(groups.getOrElse(step, Vector.empty).map(_.mapObject(_.remove("step"))): _*))
+    val pairsOut = mutable.ArrayBuffer.empty[Json]
+    val repeatOf = mutable.HashMap.empty[Long, Long]
+    val folded = mutable.HashSet.empty[Long]
+    var runStart = -1L; var prevStep = -2L; var prevKey = ""; var prevEmpty = true
+    record.hcursor.downField("pairs").as[Vector[Json]].getOrElse(Vector.empty).foreach { p =>
+      val s = num(p, "stepNumber")
+      val empty = !groups.contains(s)
+      val key = groupKey(s) + "|" + pairKey(p)
+      if (runStart >= 0 && s == prevStep + 1 && key == prevKey && empty == prevEmpty) {
+        repeatOf(runStart) += 1
+        folded += s
+        pairsOut(pairsOut.length - 1) = pairsOut.last.mapObject(_.add("repeat", Json.fromLong(repeatOf(runStart))))
+      } else {
+        runStart = s; repeatOf(s) = 0
+        pairsOut += p.mapObject(_.add("repeat", Json.fromLong(0)))
+      }
+      prevStep = s; prevKey = key; prevEmpty = empty
+    }
+    val pathOut = groups.toSeq.filterNot { case (s, _) => folded(s) }.flatMap { case (s, es) =>
+      es.map(_.mapObject(_.add("repeat", Json.fromLong(repeatOf.getOrElse(s, 0L))))) }
+    record.mapObject(_.add("pairs", Json.arr(pairsOut.toSeq: _*)).add("path", Json.arr(pathOut: _*)))
+  }
+
   def pathEntry(e: RealityEvent, step: Long): Json = Json.obj(
     "event" -> Json.fromString(e.id), "step" -> Json.fromLong(step),
     "milestone" -> Json.fromBoolean(e.getOutputVectors.nonEmpty && e.getNextVectorIds.nonEmpty),
@@ -165,9 +200,11 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
   private val SealBytes = 64L * 1024 * 1024
 
   final case class Segment(name: String, var bytes: Long = 0, var isSealed: Boolean = false, var exported: Boolean = false,
-                           var sha256: String = "", var fingerprint: String = "", var archived: Boolean = false)
+                           var sha256: String = "", var fingerprint: String = "", var archived: Boolean = false,
+                           var format: String = "")  // the K-line record format it holds, once it holds one
   final case class Meta(id: String, machine: String, sequence: String, outcome: String, closeCommit: Long,
-                        segment: String, offset: Long, line: Int)
+                        segment: String, offset: Long, line: Int, format: String = "", kind: String = "episode",
+                        openReason: String = "departure", chain: String = "")
 
   val segments = mutable.ArrayBuffer.empty[Segment]
   val metas = mutable.ArrayBuffer.empty[Meta]
@@ -197,7 +234,8 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
       m.hcursor.downField("segments").as[Vector[Json]].getOrElse(Vector.empty).foreach { s =>
         val c = s.hcursor
         known(str(s, "segment")) = Segment(str(s, "segment"), 0, c.get[Boolean]("sealed").getOrElse(false),
-          c.get[Boolean]("exported").getOrElse(false), str(s, "sha256"), str(s, "fingerprint"), c.get[Boolean]("archived").getOrElse(false))
+          c.get[Boolean]("exported").getOrElse(false), str(s, "sha256"), str(s, "fingerprint"), c.get[Boolean]("archived").getOrElse(false),
+          str(s, "format"))
       }
     }
     val names = Files.list(d).toArray.map(_.asInstanceOf[Path].getFileName.toString)
@@ -223,6 +261,7 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
         }
         i += 1
       }
+      if (seg.format.isEmpty) metas.find(m => m.segment == name && m.format.nonEmpty).foreach(m => seg.format = m.format)
       segments += seg
     }
     writeIndex()
@@ -231,11 +270,18 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
   private def indexLine(raw: String, segment: String, offset: Long, line: Int): Unit = {
     val j = parse(raw).getOrElse(Json.Null)
     str(j, "format") match {
-      case "re-kline/1" =>
+      case f @ ("re-kline/1" | "re-kline/2") =>
         val c = j.hcursor
-        val m = Meta(str(j, "id"), c.downField("focal").get[String]("machine").getOrElse(""),
+        val v2 = f == "re-kline/2"
+        val id = str(j, "id")
+        // A re-kline/1 record reads as an episode departure that roots its own chain.
+        val m = Meta(id, c.downField("focal").get[String]("machine").getOrElse(""),
           c.downField("focal").get[String]("sequence").getOrElse(""), str(j, "outcome"),
-          c.downField("close").get[Double]("commit").map(_.toLong).getOrElse(0L), segment, offset, line)
+          c.downField("close").get[Double]("commit").map(_.toLong).getOrElse(0L), segment, offset, line, f,
+          if (v2) c.get[String]("kind").getOrElse("episode") else "episode",
+          if (v2) c.downField("open").get[String]("reason").getOrElse("departure") else "departure",
+          if (v2) c.get[String]("chain").getOrElse(id) else id)
+        segments.find(_.name == segment).foreach(s => if (s.format.isEmpty) s.format = f)
         byId(m.id) = metas.length
         metas += m
       case "re-kline-event/1" =>
@@ -249,7 +295,8 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
     writeDurable(d.resolve("manifest.json"), jcs(Json.obj("segments" -> Json.arr(segments.toSeq.map(s => Json.obj(
       "segment" -> Json.fromString(s.name), "sealed" -> Json.fromBoolean(s.isSealed), "exported" -> Json.fromBoolean(s.exported),
       "sha256" -> Json.fromString(s.sha256), "fingerprint" -> Json.fromString(s.fingerprint),
-      "archived" -> Json.fromBoolean(s.archived), "bytes" -> Json.fromLong(s.bytes))): _*))) + "\n")
+      "archived" -> Json.fromBoolean(s.archived), "bytes" -> Json.fromLong(s.bytes),
+      "format" -> Json.fromString(s.format))): _*))) + "\n")
   }
 
   private def writeIndex(): Unit = dir.foreach { d =>
@@ -269,9 +316,12 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
     writeManifest()
   }
 
-  private def activeSegment(fingerprint: String, commit: Long): Segment = {
+  private def activeSegment(fingerprint: String, commit: Long, format: String): Segment = {
     segments.lastOption.filter(!_.isSealed).foreach { last =>
-      val other = last.fingerprint.nonEmpty && last.fingerprint != fingerprint && last.bytes > 0
+      // One K-line format per segment: a change seals it, as a fingerprint
+      // change does (SURFACE_SPEC "Record", re-kline/2).
+      val other = (last.fingerprint.nonEmpty && last.fingerprint != fingerprint && last.bytes > 0) ||
+        (format.nonEmpty && last.format.nonEmpty && last.format != format)
       if (!other && last.bytes < SealBytes) {
         if (last.fingerprint.isEmpty) last.fingerprint = fingerprint
         return last
@@ -285,7 +335,8 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
   }
 
   def append(out: Seq[Json], fingerprint: String, commit: Long): Unit = if (out.nonEmpty) {
-    val seg = activeSegment(fingerprint, commit)
+    val format = out.map(l => str(l, "format")).find(f => f == "re-kline/1" || f == "re-kline/2").getOrElse("")
+    val seg = activeSegment(fingerprint, commit, format)
     var offset = seg.bytes
     val raws = out.map { l => val r = jcs(l); val here = offset; offset += r.getBytes(UTF_8).length + 1; (r, here) }
     dir.foreach { d =>
@@ -347,8 +398,14 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
   def stats(maxBytes: Long): Json = {
     val byOutcome = mutable.LinkedHashMap.empty[String, Long]
     val byMachine = mutable.LinkedHashMap.empty[String, mutable.LinkedHashMap[String, Long]]
+    val byReason = mutable.LinkedHashMap.empty[String, Long]
+    val byKind = mutable.LinkedHashMap.empty[String, Long]
     metas.foreach { m =>
       byOutcome(m.outcome) = byOutcome.getOrElse(m.outcome, 0L) + 1
+      if (m.format.nonEmpty) {  // a K-line, not a composition record
+        byReason(m.openReason) = byReason.getOrElse(m.openReason, 0L) + 1
+        byKind(m.kind) = byKind.getOrElse(m.kind, 0L) + 1
+      }
       val per = byMachine.getOrElseUpdate(m.machine, mutable.LinkedHashMap.empty)
       per(m.outcome) = per.getOrElse(m.outcome, 0L) + 1
     }
@@ -356,6 +413,8 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
     Json.obj(
       "byOutcome" -> Json.fromFields(byOutcome.map { case (k, v) => k -> Json.fromLong(v) }),
       "byMachine" -> Json.fromFields(byMachine.map { case (k, v) => k -> Json.fromFields(v.map { case (o, n) => o -> Json.fromLong(n) }) }),
+      "byOpenReason" -> Json.fromFields(byReason.map { case (k, v) => k -> Json.fromLong(v) }),
+      "byKind" -> Json.fromFields(byKind.map { case (k, v) => k -> Json.fromLong(v) }),
       "segments" -> Json.fromInt(live.length), "bytes" -> Json.fromLong(live.map(_.bytes).sum),
       "budget" -> Json.fromLong(maxBytes), "warnings" -> Json.arr(warnings(maxBytes).map(Json.fromString): _*))
   }
@@ -398,6 +457,8 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
   @volatile var capture: Boolean = false
   var feedbackHops: Int = 3
   var storeMaxBytes: Long = 2L * 1024 * 1024 * 1024
+  /** klineMaxSpan: the longest window, applied to K-lines that open after it changes. */
+  var maxSpan: Int = 256
   store.refreshWarnings(storeMaxBytes)  // an over-budget population from an earlier run warns from boot
   var longestPath: Int = 7
   private var fingerprint = ""
@@ -411,6 +472,20 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     var refusedBy = ""
     var focalPairs = Vector.empty[Json]
     var focalActiveBefore: Json = Json.arr()
+    // re-kline/2 (SURFACE_SPEC "Windows", "Readings that pin the rules")
+    var reason = "departure"
+    var rank = 3
+    var continues = ""
+    var chain = ""
+    var fedBy = List.empty[String]
+    var maxSpan = 256
+    var rest = -1L
+    var restIn = Map.empty[Int, Double]
+    var restOut = Map.empty[Int, Double]
+    val histIsre = mutable.TreeMap.empty[Long, Long]
+    val histOsre = mutable.TreeMap.empty[Long, Long]
+    var claim = ""
+    var join = ""
     def openStep: Long = num(open, "step")
   }
   final class Sustain(val machine: String, val sequence: String, val event: String, var through: Long, val openStep: Long) {
@@ -422,9 +497,22 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     val asserted = mutable.HashMap.empty[(String, String), String]
     val regions = mutable.HashMap.empty[String, (RegionMapping, Option[RegionMapping])]
   }
+  /** A continuation or feedback K-line, opened at the start of the next step (reading 3). */
+  final class Carry(val machine: String, val sequence: String, val reason: String, var continues: String,
+                    var chain: String, val held: List[String], val fedBy: List[String])
+  /** A chain of K-lines across machines (SURFACE_SPEC "K-lines span machines"). */
+  final class Chain(val root: String, val rootOpenStep: Long) {
+    val ces = mutable.HashSet.empty[(String, String)]
+    val machines = mutable.HashSet.empty[String]
+    val edges = mutable.HashSet.empty[(String, String)]
+  }
 
   private var open = Vector.empty[Open]
   private var sustain = Vector.empty[Sustain]
+  private var carries = Vector.empty[Carry]
+  private val chains = mutable.HashMap.empty[String, Chain]
+  private val memberOf = mutable.HashMap.empty[String, String]
+  private var baselineSet = false
   private val closed = mutable.HashMap.empty[String, (String, String, Long, Long)]
   private val ring = mutable.ArrayBuffer.empty[StepRecord]
   private val baseline = mutable.HashMap.empty[String, List[Active]]
@@ -437,17 +525,59 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
 
   def openIds: Seq[String] = open.map(_.id) ++ sustain.map(_.id)
 
-  private sealed trait Touch { def machine: String; def sequence: String; def openStep: Long; def isNew: Boolean }
+  /** The active lists capture starts from, read from the running machines when
+    * capture starts mid-drive and after a restore, so a path already in flight
+    * opens an `entry` K-line (SURFACE_SPEC "Windows", openings). */
+  def setBaseline(machines: Iterable[Machine]): Unit = {
+    baseline.clear(); current.clear()
+    machines.foreach(m => baseline(m.name) = activesOf(m))
+    baselineSet = true
+  }
+
+  private def downstream(c: Chain, from: String, to: String): Boolean = from != to && {
+    val seen = mutable.HashSet(from)
+    var frontier = List(from)
+    var found = false
+    while (!found && frontier.nonEmpty) {
+      val next = mutable.ListBuffer.empty[String]
+      frontier.foreach(f => c.edges.foreach { case (a, b) =>
+        if (a == f && !seen(b)) { if (b == to) found = true; seen += b; next += b }
+      })
+      frontier = next.toList
+    }
+    found
+  }
+
+  private def dropDeadChains(): Unit = {
+    val live = (open.map(_.id) ++ sustain.map(_.id)).toSet
+    val keep = mutable.HashSet.empty[String] ++ carries.map(_.chain).filter(_.nonEmpty)
+    memberOf.filterInPlace { case (id, root) => val l = live(id); if (l) keep += root; l }
+    chains.filterInPlace { case (root, _) => keep(root) }
+  }
+
+  private def cellsIn(e: TrajectoryEntry, r: RegionMapping): Map[Int, Double] =
+    if (e == null) Map.empty
+    else e.nonZero.filter(c => c.index >= r.offset && c.index < r.offset + r.length).map(c => c.index -> c.value).toMap
+  private def deviation(now: Map[Int, Double], rest: Map[Int, Double]): Long =
+    now.count { case (i, v) => !rest.get(i).contains(v) }.toLong + rest.keys.count(i => !now.contains(i)).toLong
+  private def rankOf(reason: String): Int = reason match {
+    case "continuation" | "feedback" => 0
+    case "entry" => 1
+    case _ => 3
+  }
+
+  private sealed trait Touch { def machine: String; def sequence: String; def openStep: Long; def isNew: Boolean; def rank: Int; def activator: String }
   private final class KTouch(val k: Open, val isNew: Boolean) extends Touch {
-    def machine = k.machine; def sequence = k.sequence; def openStep = k.openStep
+    def machine = k.machine; def sequence = k.sequence; def openStep = k.openStep; def rank = k.rank; def activator = k.activator
     var milestones = 0
     var outcome = ""
     var difference: Json = Json.Null
     var subsumedBy = ""
     var through = 0L
+    var carry: Option[Carry] = None
   }
   private final class STouch(val id: String, val through: Long, val machine: String, val sequence: String, val openStep: Long) extends Touch {
-    def isNew = false
+    def isNew = false; def rank = 0; def activator = ""
   }
 
   def onStep(step: Long, commit: Long, sim: SimulationStep, machines: Iterable[Machine], isre: TrajectoryEntry,
@@ -456,16 +586,47 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     val byName = mutable.TreeMap.empty[String, Machine](byBytes)
     machines.foreach(m => byName(m.name) = m)
     val results = sim.machineResults.values.map(r => r.machineName -> r).toMap
-    if (ring.isEmpty && current.isEmpty) byName.foreach { case (n, m) => baseline(n) = initialActivesOf(m) }
+    if (ring.isEmpty && current.isEmpty && !baselineSet) byName.foreach { case (n, m) => baseline(n) = initialActivesOf(m) }
+    baselineSet = false
 
     val rec = new StepRecord(step, commit, isre, osre,
       sim.mergeBatch.map(op => Op(op.machineName, op.region, op.values, op.sequenceIds)))
+    val beforeOf = mutable.HashMap.empty[String, List[Active]]
     byName.foreach { case (n, m) =>
       m.perceptualMapping.foreach(pm => rec.regions(n) = (pm.input, Some(pm.output)))
       val now = activesOf(m)
       val before = current.getOrElse(n, baseline.getOrElse(n, initialActivesOf(m)))
+      beforeOf(n) = before
       if (now != before) rec.changed(n) = now
       current(n) = now
+    }
+
+    val liveBefore = (open.map(_.id) ++ sustain.map(_.id)).toSet
+    // Feeds (reading 4): who fed each machine at this step, from the last.
+    final case class Feeder(id: String, machine: String, sequence: String, openStep: Long)
+    val fedOf = mutable.HashMap.empty[String, List[Feeder]]
+    recordFor(step - 1).foreach { prev =>
+      byName.foreach { case (name, m) =>
+        m.perceptualMapping.foreach { pm =>
+          val seen = mutable.HashSet.empty[String]
+          val list = mutable.ListBuffer.empty[Feeder]
+          prev.ops.foreach { op =>
+            if (op.machine != name && overlaps(op.region, pm.input)) op.sequenceIds.foreach { sq =>  // self-feed is no feed
+              prev.asserted.get((op.machine, sq)).foreach { id =>
+                if (liveBefore(id) && seen.add(id)) {
+                  val os = closed.get(id).map(_._3).orElse(open.find(_.id == id).map(_.openStep)).getOrElse(0L)
+                  list += Feeder(id, op.machine, sq, os)
+                }
+              }
+            }
+          }
+          if (list.nonEmpty) fedOf(name) = list.toList.sortWith { (a, b) =>
+            if (a.machine != b.machine) bytesLess(a.machine, b.machine)
+            else if (a.sequence != b.sequence) bytesLess(a.sequence, b.sequence)
+            else if (a.openStep != b.openStep) a.openStep < b.openStep else bytesLess(a.id, b.id)
+          }
+        }
+      }
     }
 
     val touches = mutable.ArrayBuffer.empty[Touch]
@@ -474,82 +635,154 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     sustain.foreach(s => holder((s.machine, s.sequence, s.event)) = s.id)
     val stillOpen = mutable.HashSet.empty[Open] ++ open
     val opened = mutable.ArrayBuffer.empty[Open]
+    val nextCarries = mutable.ArrayBuffer.empty[Carry]
+    val pending = carries
+    carries = Vector.empty
+    var claims = 0
+
+    def newOpen(name: String, m: Machine, sid: String, reason: String, activator: String): Open = {
+      val in = m.perceptualMapping.map(_.input).getOrElse(RegionMapping(0, 0))
+      val out = m.perceptualMapping.map(_.output).getOrElse(RegionMapping(0, 0))
+      val k = new Open(name, sid, activator, stamp(instance, 0, step, commit), Nil, in, out)
+      k.reason = reason; k.rank = rankOf(reason); k.maxSpan = maxSpan
+      recordFor(step - 1).foreach { r => k.rest = step - 1; k.restIn = cellsIn(r.isre, in); k.restOut = cellsIn(r.osre, out) }
+      k.focalActiveBefore = activesJson(activeAt(name, step - 1))
+      k
+    }
+    // Which chain a K-line opening on (machine, sid) joins (reading 11).
+    def joinOf(machine: String, sid: String): String = {
+      val byChain = fedOf.getOrElse(machine, Nil).flatMap(f => memberOf.get(f.id).map(_ -> f)).groupBy(_._1)
+      var best = ""; var bestStep = 0L
+      byChain.toList.sortBy(_._1)(byBytes).foreach { case (root, fs) =>
+        chains.get(root).foreach { c =>
+          if (!c.ces((machine, sid)) && !fs.exists { case (_, f) => downstream(c, machine, f.machine) }) {
+            if (best.isEmpty || c.rootOpenStep < bestStep || (c.rootOpenStep == bestStep && bytesLess(root, best))) {
+              best = root; bestStep = c.rootOpenStep
+            }
+          }
+        }
+      }
+      best
+    }
 
     byName.foreach { case (name, m) =>
       results.get(name).foreach { r =>
         val input = r.transitionResult.inputVector
         val inRegion = m.perceptualMapping.map(_.input).getOrElse(RegionMapping(0, 0))
-        val outRegion = m.perceptualMapping.map(_.output).getOrElse(RegionMapping(0, 0))
         m.getAllSequences.sortBy(_.id)(byBytes).foreach { seq =>
           r.transitionResult.sequenceResults.get(seq.id).foreach { sr =>
+            val sid = seq.id
             val events = seq.getAllVectors.map(e => e.id -> e).toMap
             val matched = sr.matchedVectors.toSet
             val activated = sr.activatedVectors.toSet
             def isActive(e: String) = events.get(e).exists(_.isActive)
+            def isInitial(e: String) = events.get(e).exists(_.isInitial)
             val claimed = mutable.HashMap.empty[String, String]
+            val newHere = mutable.ArrayBuffer.empty[Open]
 
-            // Existing K-lines of this sequence, older first.
-            open.filter(k => k.machine == name && k.sequence == seq.id)
-              .sortWith((a, b) => if (a.openStep != b.openStep) a.openStep < b.openStep else bytesLess(a.activator, b.activator))
-              .foreach { k =>
-                val t = new KTouch(k, false)
-                val next = mutable.LinkedHashSet.empty[String]
-                var completedBy = ""
-                var firstFailed = ""
-                k.held.foreach { e =>
-                  events.get(e).foreach { ev =>
-                    if (matched(e)) {
-                      val p = pathEntry(ev, step)
-                      k.path :+= p
-                      if (p.hcursor.get[Boolean]("milestone").getOrElse(false)) t.milestones += 1
-                      if (ev.getNextVectorIds.isEmpty) { if (completedBy.isEmpty) completedBy = e }
-                      else {
-                        ev.getNextVectorIds.foreach { n =>
-                          if (n == e) { if (isActive(n)) next += n }
-                          else if (activated(n)) {
-                            claimed.get(n) match {
-                              case Some(who) => if (k.refusedBy.isEmpty) k.refusedBy = who
-                              case None => claimed(n) = k.id; next += n
-                            }
-                          } else holder.get((name, seq.id, n)) match {
-                            case Some(h) if h != k.id => if (k.refusedBy.isEmpty) k.refusedBy = h
-                            case Some(_) => next += n
-                            case None => ()
-                          }
-                        }
-                        if (ev.getOutputVectors.nonEmpty && isActive(e)) next += e
-                      }
-                    } else if (firstFailed.isEmpty) firstFailed = e
-                  }
-                }
-                if (completedBy.nonEmpty) {
-                  t.outcome = "completed"; t.through = step
-                  sustain :+= new Sustain(name, seq.id, completedBy, step, k.openStep)
-                } else if (next.isEmpty) {
-                  if (k.refusedBy.nonEmpty) { t.outcome = "subsumed"; t.subsumedBy = k.refusedBy }
-                  else {
-                    t.outcome = "abandoned"
-                    val e = if (firstFailed.nonEmpty) firstFailed else k.held.head
-                    t.difference = differenceOf(events(e), input, inRegion)
-                  }
-                }
-                k.held = next.toList.sorted(byBytes)
-                if (t.outcome.nonEmpty) stillOpen -= k
-                touches += t
+            // 1. Continuations and feedback K-lines of the previous step's closes.
+            pending.filter(c => c.machine == name && c.sequence == sid).foreach { c =>
+              val k = newOpen(name, m, sid, c.reason, c.held.headOption.getOrElse(""))
+              k.held = c.held; k.continues = c.continues; k.chain = c.chain; k.fedBy = c.fedBy
+              newHere += k
+            }
+            // 2. Entries: a non-initial event active before this step that no K-line holds.
+            val carried = mutable.HashSet.empty[String] ++ newHere.flatMap(_.held)
+            beforeOf.getOrElse(name, Nil).foreach { a =>
+              if (a.sequence == sid && events.contains(a.event) && !isInitial(a.event) &&
+                  !holder.contains((name, sid, a.event)) && !carried(a.event)) {
+                val k = newOpen(name, m, sid, "entry", a.event)
+                k.held = List(a.event); carried += a.event
+                newHere += k
               }
+            }
+            val ordered = newHere.toVector.sortWith((a, b) => if (a.rank != b.rank) a.rank < b.rank else bytesLess(a.activator, b.activator))
+            newHere.clear(); newHere ++= ordered
+            // What a K-line held before this step's advance.
+            val preHeld = carried.toSet ++ holder.keys.collect { case (`name`, `sid`, e) => e }
 
-            // Sustains of this sequence.
-            sustain.filter(s => s.machine == name && s.sequence == seq.id && s.id.nonEmpty).foreach { s =>
-              if (matched(s.event)) s.through = step
-              else { touches += new STouch(s.id, s.through, name, seq.id, s.openStep); s.through = -1 }
+            // 3. Advance and close every held K-line, older first.
+            val existing = open.filter(k => k.machine == name && k.sequence == sid).sortWith { (a, b) =>
+              if (a.openStep != b.openStep) a.openStep < b.openStep
+              else if (a.rank != b.rank) a.rank < b.rank else bytesLess(a.activator, b.activator)
+            }
+            (existing.map(k => (k, false)) ++ newHere.map(k => (k, true))).foreach { case (k, isNew) =>
+              val myClaim = if (isNew) { if (k.claim.isEmpty) { claims += 1; k.claim = s"#new:$claims" }; k.claim } else k.id
+              val t = new KTouch(k, isNew)
+              val next = mutable.LinkedHashSet.empty[String]
+              var completedBy = ""
+              var firstFailed = ""
+              k.held.foreach { e =>
+                events.get(e).foreach { ev =>
+                  if (matched(e)) {
+                    val p = pathEntry(ev, step)
+                    k.path :+= p
+                    if (p.hcursor.get[Boolean]("milestone").getOrElse(false)) t.milestones += 1
+                    if (ev.getNextVectorIds.isEmpty) { if (completedBy.isEmpty) completedBy = e }
+                    else {
+                      ev.getNextVectorIds.foreach { n =>
+                        if (n == e) { if (!ev.isInitial && isActive(n)) next += n }  // a dwell; an initial self-list is no re-entry
+                        else if (activated(n) || isInitial(n)) {
+                          // A successor it activated, or an initial event it re-enters.
+                          val h = holder.get((name, sid, n))
+                          claimed.get(n) match {
+                            case Some(who) if who != myClaim => if (k.refusedBy.isEmpty) k.refusedBy = who
+                            case _ if !activated(n) && h.exists(_ != k.id) => if (k.refusedBy.isEmpty) k.refusedBy = h.get
+                            case _ => claimed(n) = myClaim; next += n
+                          }
+                        } else holder.get((name, sid, n)) match {
+                          case Some(h) if h != k.id => if (k.refusedBy.isEmpty) k.refusedBy = h
+                          case Some(_) => next += n
+                          case None => ()
+                        }
+                      }
+                      if (ev.getOutputVectors.nonEmpty && isActive(e)) next += e
+                    }
+                  } else if (firstFailed.isEmpty) firstFailed = e
+                }
+              }
+              if (completedBy.nonEmpty) {
+                t.outcome = "completed"; t.through = step
+                sustain :+= new Sustain(name, sid, completedBy, step, k.openStep)
+              } else if (next.isEmpty) {
+                if (k.refusedBy.nonEmpty) { t.outcome = "subsumed"; t.subsumedBy = k.refusedBy }
+                else {
+                  t.outcome = "abandoned"
+                  val e = if (firstFailed.nonEmpty) firstFailed else k.held.head
+                  t.difference = differenceOf(events(e), input, inRegion)
+                }
+              } else {
+                // fed-back: a member of its chain, downstream of this machine, fed it.
+                val root = if (isNew) k.chain else memberOf.getOrElse(k.id, "")
+                val feeders = chains.get(root).toList.flatMap(c => fedOf.getOrElse(name, Nil)
+                  .filter(f => memberOf.get(f.id).contains(root) && downstream(c, name, f.machine)).map(_.id))
+                val held = next.toList.sorted(byBytes)
+                if (feeders.nonEmpty) {
+                  t.outcome = "fed-back"
+                  val c = new Carry(name, sid, "feedback", "", "", held, feeders); nextCarries += c; t.carry = Some(c)
+                } else if (step - k.openStep + 1 >= k.maxSpan) {
+                  t.outcome = "windowed"
+                  val c = new Carry(name, sid, "continuation", "", root, held, Nil); nextCarries += c; t.carry = Some(c)
+                }
+              }
+              k.held = next.toList.sorted(byBytes)
+              if (!isNew && t.outcome.nonEmpty) stillOpen -= k
+              touches += t
             }
 
-            // A departure: the initial event matched.
+            // Sustains of this sequence.
+            sustain.filter(s => s.machine == name && s.sequence == sid && s.id.nonEmpty).foreach { s =>
+              if (matched(s.event)) s.through = step
+              else { touches += new STouch(s.id, s.through, name, sid, s.openStep); s.through = -1 }
+            }
+
+            // 4. Departures: an initial event no K-line holds matched.
+            val heldNow = (open.filter(k => k.machine == name && k.sequence == sid).flatMap(_.held) ++ newHere.flatMap(_.held)).toSet
             events.keys.toList.sorted(byBytes).foreach { eid =>
               val ev = events(eid)
-              if (ev.isInitial && matched(eid) &&
-                  !sustain.exists(s => s.machine == name && s.sequence == seq.id && s.event == eid && s.through == step)) {
-                val k = new Open(name, seq.id, eid, stamp(instance, 0, step, commit), Nil, inRegion, outRegion)
+              if (ev.isInitial && matched(eid) && !preHeld(eid) &&
+                  !sustain.exists(s => s.machine == name && s.sequence == sid && s.event == eid && s.through == step)) {
+                val k = newOpen(name, m, sid, "departure", eid)
                 val p = pathEntry(ev, step)
                 k.path = Vector(p)
                 val t = new KTouch(k, true)
@@ -557,34 +790,54 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
                 var departs = true
                 if (ev.getNextVectorIds.isEmpty) {
                   t.outcome = "completed"; t.through = step
-                  sustain :+= new Sustain(name, seq.id, eid, step, step)
+                  sustain :+= new Sustain(name, sid, eid, step, step)
                 } else {
                   ev.getNextVectorIds.foreach { n =>
-                    if (n != eid && activated(n) && !claimed.contains(n)) { claimed(n) = "#new"; k.held = n :: k.held }
+                    if (n != eid && (activated(n) || (isInitial(n) && !heldNow(n))) && !claimed.contains(n)) {
+                      claimed(n) = "#dep"; k.held = n :: k.held
+                    }
                   }
                   k.held = k.held.sorted(byBytes)
                   if (k.held.isEmpty) departs = false
                 }
-                if (departs) {
-                  k.focalActiveBefore = activesJson(activeAt(name, step - 1))
-                  opened += k
-                  touches += t
-                }
+                if (departs) touches += t
               }
             }
+            opened ++= newHere
           }
         }
       }
     }
     sustain = sustain.filter(_.through >= 0)
+
+    // Chains of the new K-lines (reading 11), against the chains before this step.
+    touches.foreach {
+      case t: KTouch if t.isNew =>
+        val k = t.k
+        if (k.reason == "departure" || k.reason == "entry") { k.fedBy = fedOf.getOrElse(k.machine, Nil).map(_.id); k.join = joinOf(k.machine, k.sequence) }
+        else if (k.reason == "continuation") k.join = k.chain
+      case _ => ()
+    }
     ring += rec
 
-    // Ticks, in record order.
-    val ordered = touches.sortWith { (a, b) =>
+    // 5. Interest: this step on every K-line whose span covers it.
+    touches.foreach {
+      case t: KTouch =>
+        val k = t.k
+        val di = deviation(cellsIn(rec.isre, k.input), k.restIn)
+        val dout = deviation(cellsIn(rec.osre, k.output), k.restOut)
+        k.histIsre(di) = k.histIsre.getOrElse(di, 0L) + 1
+        k.histOsre(dout) = k.histOsre.getOrElse(dout, 0L) + 1
+      case _ => ()
+    }
+
+    // Ticks, in record order (a stable sort).
+    val ordered = touches.toVector.sortWith { (a, b) =>
       if (a.machine != b.machine) bytesLess(a.machine, b.machine)
       else if (a.sequence != b.sequence) bytesLess(a.sequence, b.sequence)
       else if (a.openStep != b.openStep) a.openStep < b.openStep
-      else !a.isNew && b.isNew
+      else if (a.rank != b.rank) a.rank < b.rank
+      else bytesLess(a.activator, b.activator)
     }
     val out = mutable.ArrayBuffer.empty[Json]
     ordered.foreach {
@@ -598,7 +851,21 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
           val l = tick()
           k.open = k.open.mapObject(_.add("lamport", Json.fromLong(l)))
           k.id = s"$instance:$l"
-        }
+          // Its chain: joined, carried on, or rooted by itself.
+          chains.get(k.join).filter(_ => k.join.nonEmpty) match {
+            case Some(c) =>
+              k.chain = k.join
+              c.ces += ((k.machine, k.sequence)); c.machines += k.machine
+              if (k.reason != "continuation")
+                fedOf.getOrElse(k.machine, Nil).foreach(f => if (memberOf.get(f.id).contains(k.join)) c.edges += ((f.machine, k.machine)))
+            case None =>
+              k.chain = k.id
+              val c = new Chain(k.id, step)
+              c.ces += ((k.machine, k.sequence)); c.machines += k.machine
+              chains(k.id) = c
+          }
+          memberOf(k.id) = k.chain
+        } else if (k.chain.isEmpty) k.chain = memberOf.getOrElse(k.id, k.id)
         (0 until t.milestones).foreach(_ => tick())
         k.focalPairs :+= Json.obj("stepNumber" -> Json.fromLong(step),
           "isre" -> entryJson(rec.isre, Seq(k.input)), "osre" -> entryJson(rec.osre, Seq(k.output)),
@@ -608,10 +875,15 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
           if (t.outcome == "completed")
             sustain.find(s => s.id.isEmpty && s.machine == k.machine && s.sequence == k.sequence).foreach(_.id = k.id)
           closed(k.id) = (k.machine, k.sequence, k.openStep, step)
-          out += record(k, t.outcome, Json.Null, close, t.difference, t.subsumedBy, t.through, ring = true)
+          // Refused by a K-line that opened on this step: name it by its id,
+          // assigned already, since the claimer comes first in record order.
+          val subsumedBy = if (t.subsumedBy.startsWith("#new:")) opened.find(_.claim == t.subsumedBy).map(_.id).getOrElse(t.subsumedBy)
+                           else t.subsumedBy
+          out += record(k, t.outcome, Json.Null, close, t.difference, subsumedBy, t.through, ring = true)
+          t.carry.foreach { c => c.continues = k.id; if (c.reason == "continuation") c.chain = k.chain }
         }
     }
-    // What asserted this step: contributor searches at later steps read it.
+    // What asserted this step: contributor and feed searches at later steps read it.
     ordered.foreach {
       case t: KTouch if t.milestones > 0 || t.outcome == "completed" => rec.asserted((t.k.machine, t.k.sequence)) = t.k.id
       case _ => ()
@@ -619,6 +891,8 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     sustain.foreach(s => if (s.through == step && s.id.nonEmpty) rec.asserted((s.machine, s.sequence)) = s.id)
 
     open = open.filter(stillOpen) ++ ordered.collect { case t: KTouch if t.isNew && t.outcome.isEmpty => t.k }
+    carries = nextCarries.toVector
+    dropDeadChains()
     lastStep = step; lastCommit = commit
     persist(out.toSeq)
     trimRing()
@@ -703,14 +977,23 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       activeAfter = activesJson(scope.flatMap(n => activeAt(n, closeStep)))
     } else truncated = true
     val completed = outcome == "completed"
-    Json.obj(
-      "format" -> Json.fromString("re-kline/1"),
+    def hist(h: mutable.TreeMap[Long, Long]) = Json.arr(h.toSeq.map { case (d, n) => Json.arr(Json.fromLong(d), Json.fromLong(n)) }: _*)
+    foldRuns(Json.obj(
+      "format" -> Json.fromString("re-kline/2"),
       "id" -> Json.fromString(k.id),
+      "kind" -> Json.fromString("episode"),
       "corpus" -> Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"), "fingerprint" -> Json.fromString(fingerprint)),
       "focal" -> Json.obj("machine" -> Json.fromString(k.machine), "sequence" -> Json.fromString(k.sequence)),
       "outcome" -> Json.fromString(outcome),
       "reason" -> reason,
-      "open" -> k.open,
+      "open" -> k.open.mapObject(_.add("reason", Json.fromString(k.reason))),
+      "chain" -> Json.fromString(if (k.chain.nonEmpty) k.chain else k.id),
+      "fedBy" -> Json.arr(k.fedBy.map(Json.fromString): _*),
+      "continues" -> (if (k.continues.nonEmpty) Json.fromString(k.continues) else Json.Null),
+      "episodes" -> Json.arr(),
+      "interest" -> Json.obj("rest" -> (if (k.rest < 0) Json.Null else Json.fromLong(k.rest)),
+        "isre" -> hist(k.histIsre), "osre" -> hist(k.histOsre)),
+      "window" -> Json.obj("maxSpan" -> Json.fromInt(k.maxSpan), "quietSteps" -> Json.Null),
       "close" -> close,
       "path" -> Json.arr(k.path: _*),
       "difference" -> difference,
@@ -723,7 +1006,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       "activeBefore" -> activeBefore,
       "activeAfter" -> activeAfter,
       "pairs" -> pairs,
-      "outputs" -> Json.obj("outputVector" -> Json.Null, "mergedOutputVector" -> Json.Null))
+      "outputs" -> Json.obj("outputVector" -> Json.Null, "mergedOutputVector" -> Json.Null)))
   }
 
   private def closeAll(reason: String): Seq[Json] = {
@@ -742,9 +1025,10 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
 
   def onReset(): Unit = if (capture) {
     val out = closeAll("reset")
-    open = Vector.empty; sustain = Vector.empty
+    open = Vector.empty; sustain = Vector.empty; carries = Vector.empty
+    chains.clear(); memberOf.clear()
     persist(out)
-    ring.clear(); baseline.clear(); current.clear(); lastStep = -1L
+    ring.clear(); baseline.clear(); current.clear(); lastStep = -1L; baselineSet = false
   }
 
   def onMachineRemoved(machineName: String): Unit = if (capture) {
@@ -753,12 +1037,14 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     open = gone; sustain = sGone
     val out = closeAll("machine-removed")
     open = keep; sustain = sKeep
+    carries = carries.filterNot(_.machine == machineName)
+    dropDeadChains()
     current -= machineName
     persist(out)
   }
 
   private def checkpointJson: Json = Json.obj(
-    "format" -> Json.fromString("re-kline-open/1"), "step" -> Json.fromLong(lastStep), "commit" -> Json.fromLong(lastCommit),
+    "format" -> Json.fromString("re-kline-open/2"), "step" -> Json.fromLong(lastStep), "commit" -> Json.fromLong(lastCommit),
     "fingerprint" -> Json.fromString(fingerprint),
     "open" -> Json.arr(open.map(k => Json.obj(
       "id" -> Json.fromString(k.id), "machine" -> Json.fromString(k.machine), "sequence" -> Json.fromString(k.sequence),
@@ -766,9 +1052,19 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       "path" -> Json.arr(k.path: _*), "refusedBy" -> Json.fromString(k.refusedBy),
       "focalPairs" -> Json.arr(k.focalPairs: _*), "focalActiveBefore" -> k.focalActiveBefore,
       "focalActiveAfter" -> activesJson(current.getOrElse(k.machine, Nil)),
-      "input" -> regionJsonOf(k.input), "output" -> regionJsonOf(k.output))): _*),
+      "input" -> regionJsonOf(k.input), "output" -> regionJsonOf(k.output),
+      "reason" -> Json.fromString(k.reason), "rank" -> Json.fromInt(k.rank), "continues" -> Json.fromString(k.continues),
+      "chain" -> Json.fromString(if (k.chain.nonEmpty) k.chain else k.id), "fedBy" -> Json.arr(k.fedBy.map(Json.fromString): _*),
+      "maxSpan" -> Json.fromInt(k.maxSpan), "rest" -> Json.fromLong(k.rest),
+      "restIn" -> cellsJson(k.restIn), "restOut" -> cellsJson(k.restOut),
+      "histIsre" -> histJson(k.histIsre), "histOsre" -> histJson(k.histOsre))): _*),
     "sustain" -> Json.arr(sustain.map(s => Json.obj("id" -> Json.fromString(s.id), "machine" -> Json.fromString(s.machine),
       "sequence" -> Json.fromString(s.sequence), "event" -> Json.fromString(s.event), "through" -> Json.fromLong(s.through))): _*))
+
+  private def cellsJson(m: Map[Int, Double]) =
+    Json.arr(m.toSeq.sortBy(_._1).map { case (i, v) => Json.arr(Json.fromInt(i), Json.fromDoubleOrNull(v)) }: _*)
+  private def histJson(h: mutable.TreeMap[Long, Long]) =
+    Json.arr(h.toSeq.map { case (d, n) => Json.arr(Json.fromLong(d), Json.fromLong(n)) }: _*)
 
   private def persist(out: Seq[Json]): Unit = {
     store.append(out, fingerprint, lastCommit)
@@ -789,6 +1085,15 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       k.path = oc.downField("path").as[Vector[Json]].getOrElse(Vector.empty)
       k.focalPairs = oc.downField("focalPairs").as[Vector[Json]].getOrElse(Vector.empty)
       k.focalActiveBefore = oc.downField("focalActiveBefore").focus.getOrElse(Json.arr())
+      // re-kline/2's window state; a re-kline-open/1 checkpoint has none.
+      oc.get[String]("reason").foreach(k.reason = _)
+      oc.get[String]("continues").foreach(k.continues = _)
+      oc.get[String]("chain").foreach(k.chain = _)
+      k.fedBy = oc.get[List[String]]("fedBy").getOrElse(Nil)
+      oc.get[Int]("maxSpan").foreach(k.maxSpan = _)
+      oc.get[Long]("rest").foreach(k.rest = _)
+      oc.get[List[List[Long]]]("histIsre").getOrElse(Nil).foreach { case List(d, n) => k.histIsre(d) = n; case _ => () }
+      oc.get[List[List[Long]]]("histOsre").getOrElse(Nil).foreach { case List(d, n) => k.histOsre(d) = n; case _ => () }
       record(k, "interrupted", Json.fromString("shutdown"), stamp(instance, tick(), step, commit), Json.Null, "", step, ring = false)
         .mapObject(_.add("activeAfter", oc.downField("focalActiveAfter").focus.getOrElse(Json.arr())))
     }
@@ -806,7 +1111,8 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     * first closing what the checkpoint holds, as at boot. Turning it off is
     * `capture = false`, which leaves the store and its checkpoint untouched. */
   def startCapture(): Unit = {
-    open = Vector.empty; sustain = Vector.empty
+    open = Vector.empty; sustain = Vector.empty; carries = Vector.empty
+    chains.clear(); memberOf.clear(); baselineSet = false
     closed.clear(); ring.clear(); baseline.clear(); current.clear()
     lastStep = -1L
     capture = true
@@ -814,7 +1120,8 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
   }
 
   private def trimRing(): Unit = {
-    var keepFrom = lastStep - math.max(1, longestPath * (feedbackHops + 1))
+    // W = klineMaxSpan x (hops + 1) (SURFACE_SPEC "Windows", the span limit).
+    var keepFrom = lastStep - math.max(1, maxSpan * (feedbackHops + 1))
     open.foreach(k => keepFrom = math.min(keepFrom, k.openStep - 1))
     while (ring.nonEmpty && ring.head.step < keepFrom) {
       ring.head.changed.foreach { case (n, l) => baseline(n) = l }
@@ -833,10 +1140,12 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       "focal" -> Json.obj("machine" -> Json.fromString(k.machine), "sequence" -> Json.fromString(k.sequence)),
       "open" -> k.open, "path" -> Json.arr(k.path: _*), "held" -> Json.arr(k.held.map(Json.fromString): _*))): _*))
 
-  def list(outcome: Option[String], machine: Option[String], sequence: Option[String], since: Long, limit0: Int): Json = {
+  def list(outcome: Option[String], machine: Option[String], sequence: Option[String], since: Long, limit0: Int,
+           kind: Option[String] = None, openReason: Option[String] = None, chain: Option[String] = None): Json = {
     val limit = math.min(1000, math.max(1, if (limit0 <= 0) 100 else limit0))
     val sel = store.metas.filter(m => m.closeCommit >= since && outcome.forall(_ == m.outcome) &&
-      machine.forall(_ == m.machine) && sequence.forall(_ == m.sequence)).toVector
+      machine.forall(_ == m.machine) && sequence.forall(_ == m.sequence) &&
+      kind.forall(_ == m.kind) && openReason.forall(_ == m.openReason) && chain.forall(_ == m.chain)).toVector
     val out = mutable.ArrayBuffer.empty[Json]
     var next: Json = Json.Null
     var i = 0
@@ -861,18 +1170,26 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     val body = new StringBuilder
     var count = 0
     val segs = mutable.HashSet.empty[String]
-    store.metas.filter(m => m.closeCommit >= since && (outcomes.isEmpty || outcomes(m.outcome)) &&
-      (machines.isEmpty || machines(m.machine))).foreach { m =>
+    // One record format per bundle: an export that spans the format change
+    // stops at it (reading 13).
+    val sel = store.metas.filter(m => m.closeCommit >= since && (outcomes.isEmpty || outcomes(m.outcome)) &&
+      (machines.isEmpty || machines(m.machine))).toVector
+    val format = sel.headOption.map(_.format).getOrElse("")
+    sel.takeWhile(_.format == format).foreach { m =>
       body.append(store.raw(m)).append('\n'); count += 1
       store.rawEvents(m.id).foreach { e => body.append(e).append('\n'); count += 1 }
       segs += m.segment
     }
     store.markExported(segs.toSet)
     val header = Json.obj(
-      "format" -> Json.fromString("re-kline-bundle/1"), "source" -> Json.obj("instance" -> Json.fromString(instance)),
+      "format" -> Json.fromString(if (format == "re-kline/1") "re-kline-bundle/1" else "re-kline-bundle/2"),
+      "source" -> Json.obj("instance" -> Json.fromString(instance)),
       "corpus" -> Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"), "fingerprint" -> Json.fromString(fingerprint)),
-      "controls" -> Json.obj("klineCapture" -> Json.fromBoolean(capture), "klineFeedbackHops" -> Json.fromInt(feedbackHops),
-        "klineStoreMaxBytes" -> Json.fromLong(storeMaxBytes)),
+      "controls" -> {
+        val c = Json.obj("klineCapture" -> Json.fromBoolean(capture), "klineFeedbackHops" -> Json.fromInt(feedbackHops),
+          "klineStoreMaxBytes" -> Json.fromLong(storeMaxBytes))
+        if (format == "re-kline/1") c else c.mapObject(_.add("klineMaxSpan", Json.fromInt(maxSpan)))
+      },
       "count" -> Json.fromInt(count), "sha256" -> Json.fromString(sha256Hex(body.toString)))
     jcs(header) + "\n" + body.toString
   }

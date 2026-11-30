@@ -10,8 +10,29 @@ import java.util.UUID
  * MachineLoader — loads and saves Machines from/to JSON format.
  * Mirrors the TypeScript MachineLoader exactly.
  */
+/** A machine is interned only if its CESs are disjoint (SURFACE_SPEC "CESs are
+  * disjoint"): within one sequence an event id appears once, and every
+  * nextEventIds entry names an event of its own sequence. Boot logs and skips
+  * such a machine; the POST routes answer 422. */
+final class NotDisjoint(val machine: String, val events: List[String]) extends RuntimeException("CESs are not disjoint")
+
 object MachineLoader {
   val MACHINE_JSON_VERSION = "1.0.0"
+
+  /** The event ids that break disjointness, sorted (byte order) and unique. */
+  def cesDisjointViolations(machine: io.circe.ACursor): List[String] = {
+    val bad = scala.collection.mutable.TreeSet.empty[String]
+    machine.downField("sequences").as[List[Json]].getOrElse(Nil).foreach { sj =>
+      val events = sj.hcursor.downField("events").as[List[Json]].getOrElse(Nil)
+      val ids = events.map(_.hcursor.get[String]("id").getOrElse(""))
+      ids.diff(ids.distinct).foreach(bad += _)  // a repeated role
+      val own = ids.toSet
+      events.foreach(_.hcursor.downField("nextEventIds").as[List[String]].getOrElse(Nil).foreach { n =>
+        if (!own(n)) bad += n  // reaches into another CES
+      })
+    }
+    bad.toList.sortWith((a, b) => com.realityengine.engine.Kline.bytesLess(a, b))
+  }
 
 
   def loadFromJson(jsonString: String, id: Option[String] = None): Machine = {
@@ -40,6 +61,10 @@ object MachineLoader {
     // reads differently under the two.
     val enveloped = c.downField("machine").focus.exists(_.isObject)
     val m         = if (enveloped) c.downField("machine") else c
+    cesDisjointViolations(m) match {
+      case Nil => ()
+      case bad => throw new NotDisjoint(m.get[String]("name").getOrElse("unnamed"), bad)
+    }
 
     // Version belongs to the envelope, not to the machine. Required and
     // validated there — every corpus file carries it, and loosening that would
