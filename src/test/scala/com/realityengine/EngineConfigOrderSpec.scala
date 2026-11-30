@@ -28,7 +28,7 @@ class EngineConfigOrderSpec extends AnyFlatSpec with Matchers with ScalatestRout
         .map(_.hcursor.get[String]("name").toOption.get).toList
       names shouldBe List("arbitrationRetention", "arbitrationWindow", "clone.maxActive", "historyLimit",
         "includeActiveRegions", "includeMachineResults", "includePerceptualSpace",
-        "klineCapture", "klineFeedbackHops", "klineMaxSpan", "klineStoreMaxBytes", "machineJsonSummary", "phaseDetail",
+        "klineCapture", "klineFeedbackHops", "klineFlowCapture", "klineMaxSpan", "klineQuietSteps", "klineStoreMaxBytes", "machineJsonSummary", "phaseDetail",
         "transitionsInhibited")
     }
   }

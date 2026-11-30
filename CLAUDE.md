@@ -160,7 +160,8 @@ sibling `klines/`), forced to disk before the completion is published, with
 (JCS with `CanonicalJson.formatDouble`, `MessageDigest` SHA-256). The
 controls `klineCapture` (default `false` until the PE half lands; owner,
 2026-11-26), `klineFeedbackHops`, `klineMaxSpan` (default 256, in [1, 65536],
-applied at open) and `klineStoreMaxBytes` are on
+applied at open), the phase 2 flow-window controls `klineFlowCapture` (default
+`false`) and `klineQuietSteps` (default 3, in [1, 1024]), and `klineStoreMaxBytes` are on
 `/api/engine/config`, as on C++ and LSP; `RE_KLINE_CAPTURE=1` sets capture's
 initial value. Off leaves the store untouched; on closes what the checkpoint
 holds first (`startCapture`). `KlineSpec` covers the
@@ -168,8 +169,9 @@ boundaries and the store, and each window rule, the same cases as C++ and LSP:
 the interest histogram, a dwell run, a loop with re-entry into an initial event,
 an `entry` after capture starts mid-drive (`setBaseline`, also called after a
 restore), `windowed` and its continuation, an RS1 -> RS2 chain with `fed-back`
-and `feedback`, a self-feeding run, CES disjointness and a `re-kline-bundle/2`
-export. `MachineLoader` throws `NotDisjoint` for a machine whose CESs are not
+and `feedback`, a self-feeding run, CES disjointness, a `re-kline-bundle/2`
+export, and flow windows (`quiescent` with and without an episode, `windowed` and its
+continuation). `MachineLoader` throws `NotDisjoint` for a machine whose CESs are not
 disjoint: boot skips it, and the POST routes answer 422.
 
 The PE half (`perception-engine/.../isre/Isre.scala`, CI#603) records one
