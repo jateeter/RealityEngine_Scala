@@ -488,7 +488,11 @@ class Routes(
         println(s"  ✓ ${machine.name} loaded from $filename")
         loaded += 1
       }.failed.foreach { e =>
-        println(s"  ✗ Failed to load $filename: ${e.getMessage}")
+        e match {
+          case nd: com.realityengine.services.NotDisjoint =>
+            println(s"  ✗ Refused $filename (${nd.machine}): CESs are not disjoint: ${nd.events.mkString(", ")}")
+          case _ => println(s"  ✗ Failed to load $filename: ${e.getMessage}")
+        }
         failed += 1
       }
     }
@@ -542,6 +546,11 @@ class Routes(
 
   /** A clone changes only through recycle: PUT, PATCH or DELETE on one would
     * leave its block held by a machine that no longer exists. */
+  // SURFACE_SPEC "CESs are disjoint": nothing is interned.
+  private def notDisjointJson(e: com.realityengine.services.NotDisjoint): Json = Json.obj(
+    "error" -> Json.fromString("CESs are not disjoint"), "machine" -> Json.fromString(e.machine),
+    "events" -> Json.arr(e.events.map(Json.fromString): _*))
+
   private def cloneRefused: Route =
     complete(StatusCodes.Conflict -> Json.obj("error" -> Json.fromString(
       "a clone changes only through POST /api/engine/recycle/machine/:cloneId")))
@@ -898,6 +907,19 @@ class Routes(
         () => {
           spaceRuntime.setKlineFeedbackHops(3)
           controlJson("klineFeedbackHops", "engine", Json.fromInt(3), Json.fromInt(3))
+        }),
+      // klineMaxSpan, applied to K-lines that open after it changes (SURFACE_SPEC "Windows").
+      EngineControl("klineMaxSpan", "engine",
+        () => controlJson("klineMaxSpan", "engine", Json.fromInt(spaceRuntime.klineMaxSpan), Json.fromInt(256)),
+        body => body.hcursor.get[Int]("value").toOption match {
+          case Some(v) if v >= 1 && v <= 65536 =>
+            spaceRuntime.setKlineMaxSpan(v)
+            Right(controlJson("klineMaxSpan", "engine", Json.fromInt(v), Json.fromInt(256)))
+          case _ => Left(ControlRefusal("klineMaxSpan requires a whole-number `value` in [1, 65536]", StatusCodes.BadRequest))
+        },
+        () => {
+          spaceRuntime.setKlineMaxSpan(256)
+          controlJson("klineMaxSpan", "engine", Json.fromInt(256), Json.fromInt(256))
         }),
       EngineControl("klineStoreMaxBytes", "engine",
         () => controlJson("klineStoreMaxBytes", "engine", Json.fromLong(spaceRuntime.klineStoreMaxBytes), Json.fromLong(2147483648L)),
@@ -1919,6 +1941,7 @@ class Routes(
                   addMachineToSystem(machine)
                   machine
                 } match {
+                  case Failure(e: com.realityengine.services.NotDisjoint) => complete(StatusCodes.UnprocessableEntity -> notDisjointJson(e))
                   case Failure(e)       => complete(StatusCodes.InternalServerError -> Json.obj("error" -> Json.fromString(e.getMessage)))
                   // The full form, as GET /api/machines/:id serves it; with
                   // machineJsonSummary on, the list form, as GET /api/machines
@@ -1932,6 +1955,7 @@ class Routes(
             },
             path("json" / "import") { post { entity(as[String]) { body =>
               Try(MachineLoader.loadFromJson(body)) match {
+                case Failure(e: com.realityengine.services.NotDisjoint) => complete(StatusCodes.UnprocessableEntity -> notDisjointJson(e))
                 case Failure(e)       => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString(e.getMessage)))
                 case Success(machine) => addMachineToSystem(machine); complete(Json.obj("success" -> Json.fromBoolean(true), "machine" -> machine.toJson))
               }
@@ -1958,6 +1982,7 @@ class Routes(
                   val declared = root.hcursor.downField("id").as[String].toOption
                     .filter(id => id.nonEmpty && engine.getMachine(id).isEmpty)
                   Try(MachineLoader.loadFromJson(body.noSpaces, declared)) match {
+                    case Failure(e: com.realityengine.services.NotDisjoint) => complete(StatusCodes.UnprocessableEntity -> notDisjointJson(e))
                     case Failure(e) => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString(e.getMessage)))
                     case Success(machine) =>
                       // Always ingests; a resident name is versioned and
@@ -2014,6 +2039,7 @@ class Routes(
                 put    { entity(as[Json]) { body =>
                   if (cloneSpace.isClone(id)) cloneRefused else
                   Try(MachineLoader.loadFromJson(body.noSpaces, Some(id))) match {
+                    case Failure(e: com.realityengine.services.NotDisjoint) => complete(StatusCodes.UnprocessableEntity -> notDisjointJson(e))
                     case Failure(e) => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString(e.getMessage)))
                     case Success(machine) =>
                       // A replaced corpus machine keeps its file.
@@ -2168,8 +2194,9 @@ class Routes(
         // K-lines (RealityEngine_CI#603; SURFACE_SPEC "Routes").
         pathPrefix("klines") {
           concat(
-            pathEndOrSingleSlash { get { parameters("outcome".?, "machine".?, "sequence".?, "since".?, "limit".?) {
-              (outcome, machine, sequence, since, limit) =>
+            pathEndOrSingleSlash { get { parameters("outcome".?, "machine".?, "sequence".?, "since".?, "limit".?,
+                                                    "kind".?, "openReason".?, "chain".?) {
+              (outcome, machine, sequence, since, limit, kind, openReason, chain) =>
                 def nonNegative(raw: Option[String], default: Long): Option[Long] = raw match {
                   case None | Some("") => Some(default)
                   case Some(r) if r.forall(_.isDigit) => r.toLongOption
@@ -2178,7 +2205,8 @@ class Routes(
                 (nonNegative(since, 0L), nonNegative(limit, 100L)) match {
                   case (Some(s), Some(l)) =>
                     complete(spaceRuntime.klineList(outcome.filter(_.nonEmpty), machine.filter(_.nonEmpty),
-                      sequence.filter(_.nonEmpty), s, l.toInt))
+                      sequence.filter(_.nonEmpty), s, l.toInt, kind.filter(_.nonEmpty), openReason.filter(_.nonEmpty),
+                      chain.filter(_.nonEmpty)))
                   case _ => complete(StatusCodes.BadRequest ->
                     Json.obj("error" -> Json.fromString("since and limit are non-negative integers")))
                 }

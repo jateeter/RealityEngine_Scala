@@ -52,6 +52,135 @@ class KlineSpec extends AnyFlatSpec with Matchers {
   private def path(r: Json): Seq[String] =
     r.hcursor.get[Vector[Json]]("path").getOrElse(Vector.empty).map(p => s"${p.hcursor.get[String]("event").getOrElse("")}@${p.hcursor.get[Long]("step").getOrElse(-1L)}")
 
+  private def ev(id: String, values: Seq[Int], initial: Boolean, next: Seq[String], out: Seq[Int] = Nil): String = {
+    val els = values.map(v => s"""{"value":$v,"threshold":0.5}""").mkString(",")
+    val nx = if (next.isEmpty) "" else next.map(n => s""""$n"""").mkString(""","nextEventIds":[""", ",", "]")
+    val o = if (out.isEmpty) "" else s""","outputEvents":[{"id":"$id-out","vector":[${out.mkString(",")}]}]"""
+    s"""{"id":"$id","elements":[$els],"isInitial":$initial$nx$o}"""
+  }
+  private def machineAt(name: String, in: Int, inLen: Int, out: Int, outLen: Int, seq: String, events: Seq[String]): String =
+    s"""{"version":"1.0.0","machine":{"name":"$name","description":"kline test","arbiterRule":"PASSTHROUGH","matchAlgorithm":"gte","perceptualMapping":{"input":{"offset":$in,"length":$inLen},"output":{"offset":$out,"length":$outLen}},"sequences":[{"id":"$seq","name":"$seq","events":[${events.mkString(",")}]}]}}"""
+  private def findReason(recs: Seq[Json], machine: String, reason: String, openStep: Long): Option[Json] = recs.find { r =>
+    val c = r.hcursor
+    c.downField("focal").get[String]("machine").contains(machine) && c.downField("open").get[String]("reason").contains(reason) &&
+      c.downField("open").get[Long]("step").contains(openStep)
+  }
+  private def runs(r: Json): Seq[String] =
+    r.hcursor.get[Vector[Json]]("path").getOrElse(Vector.empty).map { p =>
+      val c = p.hcursor
+      val rep = c.get[Long]("repeat").getOrElse(0L)
+      s"${c.get[String]("event").getOrElse("")}@${c.get[Long]("step").getOrElse(-1L)}" + (if (rep > 0) s"x${rep + 1}" else "")
+    }
+  private def at(j: Json, keys: String*): Json = keys.foldLeft(j)((x, k) => x.hcursor.downField(k).focus.getOrElse(Json.Null))
+
+  "A re-kline/2 record" should "carry kind, opening, chain, window and interest" in {
+    val r = new Rig(Seq(linear))
+    r.step(0 -> 1); r.step(1 -> 1); r.step(0 -> 1, 1 -> 1)
+    val c = find(r.records, "Linear", "completed", 0).get
+    at(c, "format") shouldBe Json.fromString("re-kline/2")
+    at(c, "open", "reason") shouldBe Json.fromString("departure")
+    at(c, "chain") shouldBe at(c, "id")
+    at(c, "window", "maxSpan") shouldBe Json.fromInt(256)
+    at(c, "interest", "rest") shouldBe Json.Null
+    Kline.jcs(at(c, "interest", "isre")) shouldBe "[[1,2],[2,1]]"
+    Kline.jcs(at(c, "interest", "osre")) shouldBe "[[0,2],[2,1]]"
+  }
+
+  "A dwell" should "fold its identical second step into a run" in {
+    val r = new Rig(Seq(machine("Dwell", 4, 14, "dw", Seq(
+      event("d0", Seq(1, 0), initial = true, Seq("d1"), output = false),
+      event("d1", Seq(0, 1), initial = false, Seq("d1", "d2"), output = false),
+      event("d2", Seq(1, 1), initial = false, Nil, output = true)))))
+    r.step(4 -> 1); r.step(5 -> 1); r.step(5 -> 1); r.step(4 -> 1, 5 -> 1)
+    runs(find(r.records, "Dwell", "completed", 0).get) shouldBe Seq("d0@0", "d1@1x2", "d2@3")
+  }
+
+  "A loop" should "stay inside one K-line: a b b a c" in {
+    val r = new Rig(Seq(machineAt("Loop", 0, 2, 2, 1, "loop", Seq(
+      ev("a", Seq(1, 1), true, Seq("b", "c")), ev("b", Seq(1, 0), false, Seq("b", "a")), ev("c", Seq(0, 1), false, Nil, Seq(1))))))
+    r.step(0 -> 1, 1 -> 1); r.step(0 -> 1); r.step(0 -> 1); r.step(0 -> 1, 1 -> 1); r.step(1 -> 1)
+    runs(find(r.records, "Loop", "completed", 0).get) shouldBe Seq("a@0", "b@1x2", "a@3", "c@4")
+    r.records.length shouldBe 1
+  }
+
+  "Capture turned on mid-drive" should "open an entry for the path in flight" in {
+    val r = new Rig(Seq(linear))
+    r.tracker.capture = false
+    r.step(0 -> 1)
+    r.rt.setKlineCapture(true)
+    r.step(1 -> 1); r.step(0 -> 1, 1 -> 1)
+    val e = findReason(r.records, "Linear", "entry", 1)
+    e shouldBe defined
+    at(e.get, "outcome") shouldBe Json.fromString("completed")
+    runs(e.get) shouldBe Seq("e1@1", "e2@2")
+  }
+
+  "A path longer than klineMaxSpan" should "close windowed, and its continuation be contiguous" in {
+    val r = new Rig(Seq(machineAt("Long", 0, 2, 2, 1, "long", Seq(
+      ev("l1", Seq(1, 1), true, Seq("l2")), ev("l2", Seq(1, 0), false, Seq("l3")), ev("l3", Seq(0, 1), false, Seq("l4")),
+      ev("l4", Seq(1, 0), false, Seq("l5")), ev("l5", Seq(0, 1), false, Seq("l6")), ev("l6", Seq(0, 0), false, Nil, Seq(1))))))
+    r.tracker.maxSpan = 3
+    r.step(0 -> 1, 1 -> 1)
+    r.tracker.maxSpan = 100
+    r.step(0 -> 1); r.step(1 -> 1); r.step(0 -> 1); r.step(1 -> 1); r.step()
+    val w = find(r.records, "Long", "windowed", 0).get
+    val c = findReason(r.records, "Long", "continuation", 3).get
+    at(w, "close", "step") shouldBe Json.fromLong(2)
+    at(w, "window", "maxSpan") shouldBe Json.fromInt(3)
+    at(c, "outcome") shouldBe Json.fromString("completed")
+    at(c, "continues") shouldBe at(w, "id")
+    at(c, "chain") shouldBe at(w, "chain")
+    Kline.jcs(at(c, "activeBefore")) shouldBe Kline.jcs(at(w, "activeAfter"))
+    at(c, "window", "maxSpan") shouldBe Json.fromInt(100)
+    at(c, "interest", "rest") shouldBe Json.fromLong(2)
+  }
+
+  "A chain" should "join RS2 to RS1, close RS1 fed-back, and root a feedback K-line" in {
+    val r = new Rig(Seq(
+      machineAt("RS1", 0, 2, 2, 1, "rs1", Seq(ev("a", Seq(1, 0), true, Seq("b")), ev("b", Seq(1, 0), false, Seq("b", "c"), Seq(1)),
+        ev("c", Seq(0, 1), false, Nil, Seq(0)))),
+      machineAt("RS2", 2, 1, 1, 1, "rs2", Seq(ev("a2", Seq(1), true, Seq("b2")), ev("b2", Seq(1), false, Nil, Seq(1))))))
+    r.step(0 -> 1); r.step(0 -> 1); r.step(0 -> 1, 2 -> 1); r.step(0 -> 1, 2 -> 1); r.step(0 -> 1, 2 -> 1); r.step(0 -> 1, 2 -> 1)
+    r.step(1 -> 1)
+    val x = find(r.records, "RS1", "fed-back", 0).get
+    val y = find(r.records, "RS2", "completed", 2).get
+    val z = findReason(r.records, "RS1", "feedback", 5).get
+    at(x, "close", "step") shouldBe Json.fromLong(4)
+    at(y, "chain") shouldBe at(x, "id")
+    at(y, "fedBy") shouldBe Json.arr(at(x, "id"))
+    at(z, "outcome") shouldBe Json.fromString("completed")
+    at(z, "continues") shouldBe at(x, "id")
+    at(z, "chain") shouldBe at(z, "id")
+    at(z, "fedBy") shouldBe Json.arr(at(y, "id"))
+  }
+
+  "Self-feed" should "be one member and one run" in {
+    val r = new Rig(Seq(machineAt("Self", 0, 2, 1, 1, "self", Seq(
+      ev("s1", Seq(1, 0), true, Seq("s2")), ev("s2", Seq(1, 1), false, Seq("s2", "s3"), Seq(1)), ev("s3", Seq(0, 0), false, Nil, Seq(0))))))
+    r.step(0 -> 1); r.step(0 -> 1, 1 -> 1); r.step(0 -> 1, 1 -> 1); r.step(0 -> 1, 1 -> 1); r.step()
+    val c = find(r.records, "Self", "completed", 0).get
+    runs(c) shouldBe Seq("s1@0", "s2@1x3", "s3@4")
+    at(c, "fedBy") shouldBe Json.arr()
+    r.records.length shouldBe 1
+  }
+
+  "A machine whose CESs are not disjoint" should "be refused, naming the event" in {
+    val e = intercept[com.realityengine.services.NotDisjoint] {
+      MachineLoader.loadFromJson(s"""{"version":"1.0.0","machine":{"name":"ND","perceptualMapping":{"input":{"offset":0,"length":1},"output":{"offset":1,"length":1}},"sequences":[{"id":"one","events":[${ev("x", Seq(1), true, Seq("y"))}]},{"id":"two","events":[${ev("y", Seq(1), true, Nil, Seq(1))}]}]}}""")
+    }
+    e.machine shouldBe "ND"
+    e.events shouldBe List("y")
+  }
+
+  "An export" should "be a re-kline-bundle/2 carrying klineMaxSpan" in {
+    val r = new Rig(Seq(linear))
+    r.step(0 -> 1); r.step(1 -> 1); r.step(0 -> 1, 1 -> 1)
+    val bundle = r.rt.klineExport(Set.empty, 0, Set.empty)
+    val header = parse(bundle.takeWhile(_ != '\n')).toOption.get
+    at(header, "format") shouldBe Json.fromString("re-kline-bundle/2")
+    at(header, "controls", "klineMaxSpan") shouldBe Json.fromInt(256)
+  }
+
   "JCS and SHA-256" should "match the other voters" in {
     val escaped = "\\u0001"  // the six characters \u0001
     Kline.jcs(parse("{\"b\":1,\"a\":[true,null,\"x" + escaped + "\"],\"c\":1.5e-7}").toOption.get) shouldBe
