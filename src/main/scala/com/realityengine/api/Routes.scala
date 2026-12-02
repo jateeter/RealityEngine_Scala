@@ -398,6 +398,21 @@ class Routes(
   }
 
   // machine name -> (manifest key, manifest entry); sorted for determinism.
+  /** The manifest's machines by its own key, `<domain>/<stem>` (`core/<stem>`
+    * outside `domains/`): the catalog's lookup, which never opens a file
+    * (SURFACE_SPEC "The corpus file catalog", RealityEngine_CI#677). */
+  private def semanticsByKey: Map[String, Json] =
+    semanticsManifestJson.toOption
+      .flatMap(_.hcursor.downField("machines").as[Map[String, Json]].toOption)
+      .getOrElse(Map.empty)
+
+  /** `relFile` → manifest key: without `.json`, `domains/` removed, else
+    * prefixed `core/`, as C++ and LSP derive it. */
+  private[api] def semanticsKeyForRel(relFile: String): String = {
+    val noExt = if (relFile.endsWith(".json")) relFile.dropRight(5) else relFile
+    if (noExt.startsWith("domains/")) noExt.drop("domains/".length) else s"core/$noExt"
+  }
+
   private def semanticsByName: Map[String, (String, Json)] =
     semanticsManifestJson.toOption
       .flatMap(_.hcursor.downField("machines").as[Map[String, Json]].toOption)
@@ -1935,23 +1950,20 @@ class Routes(
               val dir = new File(machinesDir)
               val dirPath = dir.getAbsoluteFile.toPath
               val files = if (dir.exists()) collectJsonFiles(dir) else Nil
-              val semantics = semanticsByName
+              // A catalog of files, never opened (SURFACE_SPEC "The corpus file
+              // catalog", RealityEngine_CI#677, option C): filename, relFile and
+              // the semantics fields by path key. name, description, version,
+              // metadata and sequenceCount were read from each file here and
+              // were placeholders on C++ and LSP, a 2-1 split on all five.
+              val semantics = semanticsByKey
               val machineList = files.flatMap { file =>
                 Try {
-                  val json = readJsonFile(file)
-                  val root = io.circe.parser.parse(json).getOrElse(io.circe.Json.obj())
-                  val m    = root.hcursor.downField("machine")
-                  val name = m.get[String]("name").getOrElse(file.getName)
+                  val relFile = dirPath.relativize(file.getAbsoluteFile.toPath).toString.replace(File.separatorChar, '/')
                   val base = Json.obj(
-                    "filename"      -> Json.fromString(file.getName),
-                    "relFile"       -> Json.fromString(dirPath.relativize(file.getAbsoluteFile.toPath).toString.replace(File.separatorChar, '/')),
-                    "name"          -> Json.fromString(name),
-                    "description"   -> Json.fromString(m.get[String]("description").getOrElse("")),
-                    "version"       -> Json.fromString(root.hcursor.get[String]("version").getOrElse("1.0.0")),
-                    "metadata"      -> m.downField("metadata").as[Json].getOrElse(Json.obj()),
-                    "sequenceCount" -> Json.fromInt(m.downField("sequences").as[Vector[Json]].map(_.length).getOrElse(0))
+                    "filename" -> Json.fromString(file.getName),
+                    "relFile"  -> Json.fromString(relFile)
                   )
-                  semantics.get(name).fold(base) { case (_, entry) =>
+                  semantics.get(semanticsKeyForRel(relFile)).fold(base) { entry =>
                     val c = entry.hcursor
                     base.deepMerge(Json.obj(
                       "semanticsIri"  -> c.get[String]("iri").toOption.map(Json.fromString).getOrElse(Json.Null),
