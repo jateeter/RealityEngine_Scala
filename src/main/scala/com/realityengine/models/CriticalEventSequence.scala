@@ -71,7 +71,13 @@ class CriticalEventSequence(
     * runtimes emit the same bytes for the same sequence. */
   def getInitialVectorIds: List[String]                  = initialVectorIds.toList.sorted
   def getOutputVectorIds: List[String]                   = outputVectorIds.toList.sorted
-  def getActiveVectors: List[RealityEvent]              = vectors.values.filter(_.isActive).toList
+  /** Active events by id: the canonical order (owner ruling 2026-12-02,
+    * RealityEngine_CI#678). The transition walks them in this order, so a
+    * machine's representative pick, `machineOutput`, is the first asserting
+    * member by sequence id and then event id, as on C++, LSP and Rust. An
+    * immutable Map's own order is insertion order up to four entries and hash
+    * order beyond, which made this runtime the outlier on five machines. */
+  def getActiveVectors: List[RealityEvent]              = vectors.values.filter(_.isActive).toList.sortBy(_.id)
 
   // ── Lifecycle ────────────────────────────────────────────────────────────
 
@@ -119,7 +125,8 @@ class CriticalEventSequence(
    *
    * Rules:
    *  1. Clear the per-cycle wasJustMatched flag on every vector.
-   *  2. Match every active vector against the input — order irrelevant.
+   *  2. Match every active vector against the input, in id order (#678):
+   *     the order the asserted outputs are collected in, and so the pick.
    *  3. For matched vectors: collect outputs, queue successor IDs.
    *  4. Apply all queued activations AFTER the full loop (deferred / atomic).
    */
