@@ -277,14 +277,17 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   def setKlineStoreMaxBytes(v: Long): Unit = stepLock.synchronized { klines.storeMaxBytes = v; klines.store.refreshWarnings(v) }
   /** The K-line store's budget warnings, for /api/health; never takes the step lock. */
   def klineHealthWarnings: Seq[String] = klines.store.healthWarnings
-  def klineOpen: io.circe.Json = stepLock.synchronized(klines.openJson)
-  def klineStats: io.circe.Json = stepLock.synchronized(klines.stats)
-  def klineGet(id: String): Option[io.circe.Json] = stepLock.synchronized(klines.get(id))
+  // A K-line read starts a pending capture first (its checkpoint recovery), so
+  // the store's first reader sees what a restart closed.
+  private def klineRead[A](read: => A): A = stepLock.synchronized { klines.beginIfPending(); read }
+  def klineOpen: io.circe.Json = klineRead(klines.openJson)
+  def klineStats: io.circe.Json = klineRead(klines.stats)
+  def klineGet(id: String): Option[io.circe.Json] = klineRead(klines.get(id))
   def klineList(outcome: Option[String], machine: Option[String], sequence: Option[String], since: Long, limit: Int,
                 kind: Option[String] = None, openReason: Option[String] = None, chain: Option[String] = None): io.circe.Json =
-    stepLock.synchronized(klines.list(outcome, machine, sequence, since, limit, kind, openReason, chain))
+    klineRead(klines.list(outcome, machine, sequence, since, limit, kind, openReason, chain))
   def klineExport(outcomes: Set[String], since: Long, machinesSel: Set[String]): String =
-    stepLock.synchronized(klines.exportBundle(outcomes, since, machinesSel))
+    klineRead(klines.exportBundle(outcomes, since, machinesSel))
   /** The participant clock itself: the routes apply the receive and send rules
     * to it on every request (RealityEngine_CI#600). */
   def participantClock: InstanceClock = clock
