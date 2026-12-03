@@ -3,7 +3,7 @@ package com.realityengine.perception.clock
 import akka.http.scaladsl.model.StatusCodes
 import akka.http.scaladsl.model.headers.RawHeader
 import akka.http.scaladsl.server.Directives._
-import akka.http.scaladsl.server.{RejectionHandler, Route}
+import akka.http.scaladsl.server.{MalformedRequestContentRejection, RejectionHandler, Route}
 import de.heikoseeberger.akkahttpcirce.FailFastCirceSupport._
 import io.circe.Json
 import sttp.client3.{DelegateSttpBackend, Identity, Request, Response, SttpBackend}
@@ -64,6 +64,18 @@ object ParticipantClock {
       } yield Json.obj("instance" -> Json.fromString(instance), "lamport" -> Json.fromLong(lamport))
     }).getOrElse(Json.Null)
 
+  /** A request body that is not valid JSON is bad input: 400 with the error
+    * envelope, `{"error": "invalid JSON body: ..."}` and a JSON content type
+    * (SURFACE_SPEC.md "Error envelope", owner ruling 2026-11-01,
+    * RealityEngine_CI#691, Scala#202). akka-http's default answered the same
+    * 400 as plain text. Every other rejection keeps the default. */
+  val rejections: RejectionHandler = RejectionHandler.newBuilder()
+    .handle { case MalformedRequestContentRejection(message, _) =>
+      complete(StatusCodes.BadRequest, Json.obj("error" -> Json.fromString(s"invalid JSON body: $message")))
+    }
+    .result()
+    .withFallback(RejectionHandler.default)
+
   /** The server half, around every route. */
   def directive(inner: Route): Route = extractRequest { request =>
     val c      = booted
@@ -72,10 +84,10 @@ object ParticipantClock {
     values match {
       case Seq() =>
         c.countHeader(InstanceClock.HeaderMissing); c.receive(None)
-        stamp(handleRejections(RejectionHandler.default)(inner))
+        stamp(handleRejections(rejections)(inner))
       case Seq(one) if InstanceClock.parseHeader(one).isDefined =>
         c.countHeader(InstanceClock.HeaderReceived); c.receive(InstanceClock.parseHeader(one))
-        stamp(handleRejections(RejectionHandler.default)(inner))
+        stamp(handleRejections(rejections)(inner))
       case _ =>
         c.countHeader(InstanceClock.HeaderRejected); c.receive(None)
         stamp(complete(StatusCodes.BadRequest, Json.obj("error" -> Json.fromString("malformed RE-Clock header"))))
