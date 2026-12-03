@@ -179,6 +179,10 @@ class Routes(
   // The id this engine instance was launched as (INSTANCE_ID, e.g. scala-1): the
   // middle segment of every clone id. Without it nothing can be cloned.
   private val engineInstance = sys.env.getOrElse("INSTANCE_ID", "")
+  // PUT /api/config/threshold writes it and GET /api/config reports it
+  // (SURFACE_SPEC.md; RealityEngine_CI#674, RealityEngine_Scala#199). No engine
+  // matches with it (§ Comparators); it is held for RealityEngine_CI#675.
+  private val matchThresholdRef         = new AtomicReference[Double](0.5)
   private val historyLimitRef           = new AtomicReference[Int](250)
   // Runtime snapshots (RealityEngine_CI#287): the store, RE_SNAPSHOT_STORE.
   private val snapshotStore = com.realityengine.engine.Snapshot.Store.fromEnvironment()
@@ -1432,7 +1436,7 @@ class Routes(
             // resident and live the whole time (RealityEngine_CI#422).
             pathEnd { get { complete(Json.obj(
               "eventDimension"   -> Json.fromInt(spaceRuntime.getPerceptualSpace.getPerceptualVector.length),
-              "matchThreshold"    -> Json.fromDouble(0.5).get,
+              "matchThreshold"    -> Json.fromDoubleOrNull(matchThresholdRef.get),
               "qdrantUrl"         -> Json.fromString(sys.env.getOrElse("QDRANT_URL", "http://localhost:4333")),
               "collectionName"    -> Json.fromString(sys.env.getOrElse("COLLECTION_NAME", "reality-events"))
             )) } },
@@ -1474,8 +1478,26 @@ class Routes(
                   }
               }
             } } },
-            path("threshold") { put { parameter("threshold".as[Double].?(0.5)) { t =>
-              complete(Json.obj("success" -> Json.fromBoolean(true), "threshold" -> Json.fromDoubleOrNull(t)))
+            // A missing parameter changes nothing and answers the current
+            // value; a value that is not wholly a finite number is a 400 and
+            // changes nothing. It echoed the parameter (default 0.5) and stored
+            // nothing: a write reporting success with no effect, the defect
+            // #425 removed from the dimension route.
+            path("threshold") { put { parameter("threshold".?) { raw =>
+              raw.filter(_.nonEmpty) match {
+                case None =>
+                  complete(Json.obj("success" -> Json.fromBoolean(true),
+                    "threshold" -> Json.fromDoubleOrNull(matchThresholdRef.get)))
+                case Some(text) => Routes.parseFiniteNumber(text) match {
+                  case None =>
+                    complete(StatusCodes.BadRequest -> Json.obj(
+                      "error" -> Json.fromString("threshold must be a number")))
+                  case Some(t) =>
+                    matchThresholdRef.set(t)
+                    complete(Json.obj("success" -> Json.fromBoolean(true),
+                      "threshold" -> Json.fromDoubleOrNull(t)))
+                }
+              }
             } } }
           )
         },
@@ -2624,4 +2646,14 @@ private[api] final case class EngineControl(
   write: Json => Either[ControlRefusal, Json],
   reset: () => Json
 )
+}
+
+object Routes {
+  private val DecimalNumber = """[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?""".r
+
+  /** A query value read as a number (RealityEngine_CI#674): the whole string
+   *  must be a decimal number and the result finite. `toDouble` alone would
+   *  accept "NaN", "Infinity", "0x1p3", "1d" and surrounding spaces. */
+  def parseFiniteNumber(text: String): Option[Double] =
+    if (DecimalNumber.matches(text)) Some(text.toDouble).filter(_.isFinite) else None
 }
