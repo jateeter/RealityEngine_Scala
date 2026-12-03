@@ -77,7 +77,11 @@ class SemanticIdentitySpec extends AnyFlatSpec with Matchers with ScalatestRoute
         .hcursor.downField("machines").as[Vector[Json]].getOrElse(Vector.empty)
       machines should have size 1
       val c = machines.head.hcursor
-      c.get[String]("name") shouldBe Right("Test Machine")
+      // A catalog of files (RealityEngine_CI#677): only these keys, and the
+      // semantics found by path key, not by the machine's name.
+      machines.head.asObject.map(_.keys.toList.sorted) shouldBe
+        Some(List("filename", "relFile", "semanticsHash", "semanticsIri"))
+      c.get[String]("relFile") shouldBe Right("domains/test/TestMachine.json")
       c.get[String]("semanticsIri").isRight shouldBe true
       c.get[String]("semanticsHash") shouldBe Right(hash)
     }
