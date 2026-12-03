@@ -293,4 +293,21 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     pe.enforceBudget(0)
     pe.healthWarnings.head should startWith("isreStoreMaxBytes reached")
   }
+
+  // Owner ruling 2026-12-02 (SURFACE_SPEC "The K-line store", loading on demand).
+  "A K-line store" should "read nothing when opened, and load on first use" in {
+    val dir = java.nio.file.Files.createTempDirectory("kline-lazy")
+    def rec(c: Long) = io.circe.Json.obj("format" -> io.circe.Json.fromString("re-kline/1"),
+      "id" -> io.circe.Json.fromString(s"a:$c"), "close" -> io.circe.Json.obj("commit" -> io.circe.Json.fromLong(c)))
+    new KlineStore(Some(dir)).append(Seq(rec(1), rec(2)), "fp", 1)
+    val again = new KlineStore(Some(dir))
+    again.loaded shouldBe false
+    again.metas.map(_.id) shouldBe Seq("a:1", "a:2")
+    again.loaded shouldBe true
+
+    val t = new KlineTracker("01a218ae-9950-76ed-aded-d4cf80228cf4", new KlineStore(Some(dir)), () => 1L)
+    t.startCaptureOnDemand()
+    t.capture shouldBe true
+    t.store.loaded shouldBe false
+  }
 }

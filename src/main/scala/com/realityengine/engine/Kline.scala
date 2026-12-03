@@ -206,14 +206,25 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
                         segment: String, offset: Long, line: Int, format: String = "", kind: String = "episode",
                         openReason: String = "departure", chain: String = "")
 
-  val segments = mutable.ArrayBuffer.empty[Segment]
-  val metas = mutable.ArrayBuffer.empty[Meta]
+  // Read on first use, never at construction (owner ruling 2026-12-02,
+  // SURFACE_SPEC "The K-line store", loading on demand): a store of ~900 MB read
+  // at boot held the engine off its port past every health wait. Every public
+  // reader or writer calls ensureLoaded(); `loaded` says whether it has run.
+  @volatile private var loadedFlag = dir.isEmpty
+  def loaded: Boolean = loadedFlag
+  def ensureLoaded(): Unit = if (!loadedFlag) synchronized {
+    if (!loadedFlag) { loadedFlag = true; dir.foreach(load) }
+  }
+  private val segmentsBuf = mutable.ArrayBuffer.empty[Segment]
+  private val metasBuf = mutable.ArrayBuffer.empty[Meta]
+  def segments: mutable.ArrayBuffer[Segment] = { ensureLoaded(); segmentsBuf }
+  def metas: mutable.ArrayBuffer[Meta] = { ensureLoaded(); metasBuf }
   private val byId = mutable.HashMap.empty[String, Int]
   private val events = mutable.HashMap.empty[String, Vector[(Long, String)]]
   private val lines = mutable.ArrayBuffer.empty[String]
   private var appends = 0
 
-  dir.foreach { d => Files.createDirectories(d); load(d) }
+  dir.foreach(d => Files.createDirectories(d))
 
   private def segmentCommit(name: String): Long = {
     val dash = name.indexOf('-'); val dot = name.lastIndexOf('.')
@@ -335,6 +346,7 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
   }
 
   def append(out: Seq[Json], fingerprint: String, commit: Long): Unit = if (out.nonEmpty) {
+    ensureLoaded()
     val format = out.map(l => str(l, "format")).find(f => f == "re-kline/1" || f == "re-kline/2").getOrElse("")
     val seg = activeSegment(fingerprint, commit, format)
     var offset = seg.bytes
@@ -376,7 +388,7 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
         new String(out.toByteArray, UTF_8)
       } finally ch.close()
   }
-  def rawEvents(id: String): Seq[String] = events.getOrElse(id, Vector.empty).map(_._2)
+  def rawEvents(id: String): Seq[String] = { ensureLoaded(); events.getOrElse(id, Vector.empty).map(_._2) }
 
   def record(m: Meta): Json = {
     val j = parse(raw(m)).getOrElse(Json.Null)
@@ -385,7 +397,7 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
       case None => j
     }
   }
-  def recordById(id: String): Option[Json] = byId.get(id).map(i => record(metas(i)))
+  def recordById(id: String): Option[Json] = { ensureLoaded(); byId.get(id).map(i => record(metas(i))) }
 
   def warnings(maxBytes: Long): Seq[String] = {
     val live = segments.filter(s => s.isSealed && !s.archived)
@@ -462,7 +474,14 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
   /** Phase 2, flow windows: whether new flow K-lines open, and the quiet steps that close one. */
   var flowCapture: Boolean = false
   var quietSteps: Int = 3
-  store.refreshWarnings(storeMaxBytes)  // an over-budget population from an earlier run warns from boot
+  // No budget check here: it would read the store at boot. The warning reaches
+  // /api/health once the store has been read (SURFACE_SPEC "The K-line store").
+  /** klineCapture on at boot (RE_KLINE_CAPTURE): capture reports on and starts,
+    * as startCapture does, at the first step, reset, removal or baseline, so
+    * boot reads no part of the store. */
+  @volatile private var pendingStart = false
+  def startCaptureOnDemand(): Unit = { capture = true; pendingStart = true }
+  private def beginIfPending(): Unit = if (pendingStart) startCapture()
   var longestPath: Int = 7
   private var fingerprint = ""
   private var lastStep = -1L
@@ -541,6 +560,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     * capture starts mid-drive and after a restore, so a path already in flight
     * opens an `entry` K-line (SURFACE_SPEC "Windows", openings). */
   def setBaseline(machines: Iterable[Machine]): Unit = {
+    beginIfPending()
     baseline.clear(); current.clear()
     machines.foreach(m => baseline(m.name) = activesOf(m))
     baselineSet = true
@@ -595,6 +615,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
 
   def onStep(step: Long, commit: Long, sim: SimulationStep, machines: Iterable[Machine], isre: TrajectoryEntry,
              osre: TrajectoryEntry, fp: String): Unit = if (capture) {
+    beginIfPending()
     fingerprint = fp
     val byName = mutable.TreeMap.empty[String, Machine](byBytes)
     machines.foreach(m => byName(m.name) = m)
@@ -1116,6 +1137,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
   }
 
   def onReset(): Unit = if (capture) {
+    beginIfPending()
     val out = closeAll("reset")
     open = Vector.empty; sustain = Vector.empty; carries = Vector.empty
     chains.clear(); memberOf.clear()
@@ -1125,6 +1147,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
   }
 
   def onMachineRemoved(machineName: String): Unit = if (capture) {
+    beginIfPending()
     val (gone, keep) = open.partition(_.machine == machineName)
     val (sGone, sKeep) = sustain.partition(_.machine == machineName)
     open = gone; sustain = sGone
@@ -1210,6 +1233,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     * first closing what the checkpoint holds, as at boot. Turning it off is
     * `capture = false`, which leaves the store and its checkpoint untouched. */
   def startCapture(): Unit = {
+    pendingStart = false
     open = Vector.empty; sustain = Vector.empty; carries = Vector.empty
     chains.clear(); memberOf.clear(); baselineSet = false; rest.clear()
     closed.clear(); ring.clear(); baseline.clear(); current.clear()
@@ -1316,8 +1340,8 @@ object KlineTracker {
     } else None
     val t = new KlineTracker(instance, new KlineStore(dir), tick)
     if (capture) {
-      System.err.println(s"K-line capture on — store ${dir.map(_.toString).getOrElse("in memory")}")
-      t.startCapture()
+      System.err.println(s"K-line capture on — store ${dir.map(_.toString).getOrElse("in memory")} (read on demand)")
+      t.startCaptureOnDemand()
     }
     t
   }
