@@ -105,15 +105,17 @@ class OutputArbiter(private var rule: ArbiterRule = ArbiterRule.AND) {
    */
   private def combineOutputs(outputs: List[OutputVector]): OutputVector = {
     import io.circe.Json
-    val sources      = outputs.map(o => Json.fromString(o.id))
-    val descriptions = outputs.flatMap(o =>
-      o.metadata.get("description").flatMap(_.asString)
-    )
+    val sources = outputs.map(o => Json.fromString(o.id))
+    // Exactly these three keys, as C++ and LSP emit them (owner ruling on
+    // RealityEngine_Scala#248, 2026-12-03). This runtime also carried
+    // `descriptions`, the members' own `description`s; nothing read it, and it
+    // kept the machine-output parity stage at 13 of 79. A member's description
+    // is still on the member, in the transition's outputs.
     val meta = Map(
-      "arbiter"       -> Json.fromBoolean(true),
-      "combinedFrom"  -> Json.fromInt(outputs.length),
-      "sources"       -> Json.arr(sources: _*)
-    ) ++ (if (descriptions.nonEmpty) Map("descriptions" -> Json.arr(descriptions.map(Json.fromString): _*)) else Map.empty)
+      "arbiter"      -> Json.fromBoolean(true),
+      "combinedFrom" -> Json.fromInt(outputs.length),
+      "sources"      -> Json.arr(sources: _*)
+    )
 
     // `provenance` names the INPUT events that caused this output; `sources`
     // above names the OUTPUT events folded into it. Different facts, and both
