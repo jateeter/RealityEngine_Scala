@@ -481,7 +481,9 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     * boot reads no part of the store. */
   @volatile private var pendingStart = false
   def startCaptureOnDemand(): Unit = { capture = true; pendingStart = true }
-  private def beginIfPending(): Unit = if (pendingStart) startCapture()
+  /** Starts a pending capture now. Every K-line read calls it first, so the
+    * checkpoint's open K-lines are closed before the store answers anyone. */
+  def beginIfPending(): Unit = if (pendingStart) startCapture()
   var longestPath: Int = 7
   private var fingerprint = ""
   private var lastStep = -1L
