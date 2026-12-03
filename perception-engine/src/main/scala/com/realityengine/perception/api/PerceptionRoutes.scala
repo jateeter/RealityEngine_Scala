@@ -252,8 +252,11 @@ class PerceptionRoutes(
   private val ollamaCompletionSourceMappingId = sys.env.getOrElse("OLLAMA_COMPLETION_SOURCE_MAPPING_ID", "agent-completion-risk")
   // The OpenAI route speaks the Responses API to the engine's local LLM by
   // default, never a cloud provider, and the key is optional (owner ruling
-  // 2026-11-01, SURFACE_SPEC.md § Integrations; RealityEngine_CI#692).
-  private val openAiBaseUrl      = sys.env.getOrElse("OPENAI_BASE_URL",   "http://localhost:11434/v1").reverse.dropWhile(_ == '/').reverse
+  // 2026-11-01, SURFACE_SPEC.md § Integrations; RealityEngine_CI#692): the
+  // Ollama base URL's /v1, so on the TLS lane it follows OLLAMA_BASE_URL to
+  // Ollama's front rather than naming a plaintext URL of its own.
+  private val openAiBaseUrl      = sys.env.getOrElse("OPENAI_BASE_URL",
+    s"${ollamaBaseUrl.reverse.dropWhile(_ == '/').reverse}/v1").reverse.dropWhile(_ == '/').reverse
   private val openAiApiKey       = sys.env.get("OPENAI_API_KEY").filter(_.nonEmpty)
   private val openAiModel        = sys.env.getOrElse("OPENAI_MODEL",      "nemotron-3-nano:4b-mlx")
   private val openAiCompletionSourceMappingId = sys.env.getOrElse("OPENAI_COMPLETION_SOURCE_MAPPING_ID", "agent-completion-risk")
