@@ -153,7 +153,7 @@ class RealityEngine(
             // for a machine placed beyond that width — a clone in the clone band
             // [20480:86015] (SURFACE_SPEC.md, "Cloneable machines") — where the
             // patch appends rather than overwrites.
-            else processResolvedInput(machine, machineId, inputVector, universalDimension)
+            else processResolvedInput(machine, machineId, inputVector)
         }
     }
 
@@ -162,18 +162,21 @@ class RealityEngine(
       case None => Future.failed(new NoSuchElementException(s"Machine not found: $machineId"))
       case Some(machine) =>
         val machineInput = perceptionEngine.resolveInputEventVectorForMachine(universalInputSpace, machine)
-        processResolvedInput(machine, machineId, machineInput, universalInputSpace.length)
+        processResolvedInput(machine, machineId, machineInput)
     }
 
-  /** One machine's transition on its already-resolved input. `dimension` is
-    * reported in the output's metadata as the universal space it came from. */
-  private def processResolvedInput(machine: Machine, machineId: String, machineInput: Vector[Double],
-                                   dimension: Int): Future[MachineTransitionResult] = {
+  /** One machine's transition on its already-resolved input.
+    *
+    * The pick (`machineOutput`) is returned as the arbiter made it. This runtime
+    * used to tag it with `machineId`, `machineName`, `perceptionUsed`,
+    * `universalSpaceDimension` and `outputMergedToPerceptualSpace`; C++, LSP and
+    * the followers carry none of them, nothing read them, and the pick's
+    * metadata is compared across runtimes (owner ruling on
+    * RealityEngine_Scala#248, 2026-12-03: Scala conforms to C++ and LSP). The
+    * machine is named by the route that was called. */
+  private def processResolvedInput(machine: Machine, machineId: String,
+                                   machineInput: Vector[Double]): Future[MachineTransitionResult] = {
         val actor          = machineActors(machineId)
-        val tagMachineId   = Json.fromString(machineId)
-        val tagMachineName = Json.fromString(machine.name)
-        val tagDim         = Json.fromInt(dimension)
-        val hasMerge       = machine.perceptualMapping.isDefined
 
         (actor ? MachineActor.ProcessInput(machineInput)).mapTo[MachineActor.ProcessInputResult].map { pr =>
           val result = pr.result
@@ -197,15 +200,7 @@ class RealityEngine(
             }
           }
 
-          val tagMerged = Json.fromBoolean(result.arbiterMetadata.shouldOutput && hasMerge)
-          result.copy(machineOutput = result.machineOutput.map { ov =>
-            ov.copy(metadata = ov.metadata ++
-              Map("machineId"                     -> tagMachineId,
-                  "machineName"                   -> tagMachineName,
-                  "perceptionUsed"                -> RealityEngine.JsonTrue,
-                  "universalSpaceDimension"       -> tagDim,
-                  "outputMergedToPerceptualSpace" -> tagMerged))
-          })
+          result
         }
   }
 
@@ -221,7 +216,6 @@ class RealityEngine(
    */
   def processUniversalInputForAllMachines(universalInputSpace: Vector[Double]): Future[Map[String, MachineTransitionResult]] = {
     val resolvedInputs = perceptionEngine.resolveInputsForMachines(universalInputSpace, machines)
-    val tagDim         = Json.fromInt(universalInputSpace.length)
 
     val askFutures: List[Future[(Machine, String, MachineTransitionResult)]] =
       machines.iterator.flatMap { case (machineId, machine) =>
@@ -229,9 +223,7 @@ class RealityEngine(
           machineInput <- resolvedInputs.get(machineId)
           actor        <- machineActors.get(machineId)
         } yield {
-          val inputHash      = machineInput.hashCode
-          val tagMachineId   = Json.fromString(machineId)
-          val tagMachineName = Json.fromString(machine.name)
+          val inputHash = machineInput.hashCode
 
           inputCache.get(machineId) match {
             case Some((h, cached)) if h == inputHash && !cached.arbiterMetadata.shouldOutput =>
@@ -239,13 +231,8 @@ class RealityEngine(
             case _ =>
               (actor ? MachineActor.ProcessInput(machineInput)).mapTo[MachineActor.ProcessInputResult].map { pr =>
                 coverage.record(machine, pr.result)
-                val tagged = pr.result.copy(machineOutput = pr.result.machineOutput.map { ov =>
-                  ov.copy(metadata = ov.metadata ++
-                    Map("machineId"               -> tagMachineId,
-                        "machineName"             -> tagMachineName,
-                        "perceptionUsed"          -> RealityEngine.JsonTrue,
-                        "universalSpaceDimension" -> tagDim))
-                })
+                // Untagged, as on the single-machine path (Scala#248).
+                val tagged = pr.result
                 if (!tagged.arbiterMetadata.shouldOutput) inputCache.put(machineId, (inputHash, tagged))
                 else inputCache.remove(machineId)
                 (machine, machineId, tagged)
@@ -515,6 +502,5 @@ class RealityEngine(
 }
 
 object RealityEngine {
-  val JsonTrue: Json = Json.fromBoolean(true)
   implicit val askTimeout: Timeout = Timeout(5.seconds)
 }
