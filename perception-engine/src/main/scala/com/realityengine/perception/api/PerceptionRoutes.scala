@@ -247,13 +247,15 @@ class PerceptionRoutes(
   // unavailable"). The same list and rule are in the C++, LSP and TypeScript
   // PEs: all engines must send or omit `format` identically for a model
   // (RealityEngine_CI docs/OLLAMA_INTEGRATION.md, "Structured output").
-  private val ollamaNoStructuredOutputModels = Set("nemotron-3-nano")
   private def ollamaSupportsStructuredOutput(model: String): Boolean =
-    !ollamaNoStructuredOutputModels.contains(model.takeWhile(_ != ':'))
+    PerceptionRoutes.supportsStructuredOutput(model)
   private val ollamaCompletionSourceMappingId = sys.env.getOrElse("OLLAMA_COMPLETION_SOURCE_MAPPING_ID", "agent-completion-risk")
-  private val openAiBaseUrl      = sys.env.getOrElse("OPENAI_BASE_URL",   "https://api.openai.com/v1")
-  private val openAiApiKey       = sys.env.get("OPENAI_API_KEY")
-  private val openAiModel        = sys.env.getOrElse("OPENAI_MODEL",      "gpt-5")
+  // The OpenAI route speaks the Responses API to the engine's local LLM by
+  // default, never a cloud provider, and the key is optional (owner ruling
+  // 2026-11-01, SURFACE_SPEC.md § Integrations; RealityEngine_CI#692).
+  private val openAiBaseUrl      = sys.env.getOrElse("OPENAI_BASE_URL",   "http://localhost:11434/v1").reverse.dropWhile(_ == '/').reverse
+  private val openAiApiKey       = sys.env.get("OPENAI_API_KEY").filter(_.nonEmpty)
+  private val openAiModel        = sys.env.getOrElse("OPENAI_MODEL",      "nemotron-3-nano:4b-mlx")
   private val openAiCompletionSourceMappingId = sys.env.getOrElse("OPENAI_COMPLETION_SOURCE_MAPPING_ID", "agent-completion-risk")
   private val acpEnabled         = sys.env.get("ACP_ENABLED").forall(v => Set("true", "1", "yes").contains(v.toLowerCase))
   private val acpEndpointUrl     = sys.env.get("OPENCLAW_GATEWAY_URL")
@@ -1533,37 +1535,51 @@ class PerceptionRoutes(
 
     // ── OpenAI ───────────────────────────────────────────────────────────────
     path("api" / "integrations" / "openai" / "status") {
-      get { complete(Json.obj(
-        "enabled"       -> openAiApiKey.isDefined.asJson,
-        "configured"    -> openAiApiKey.isDefined.asJson,
-        "baseUrl"       -> openAiBaseUrl.asJson,
-        "model"         -> openAiModel.asJson,
-        "keyConfigured" -> openAiApiKey.isDefined.asJson,
-        "completionSourceMappingId" -> openAiCompletionSourceMappingId.asJson
-      )) }
+      // Asks {baseUrl}/models with or without a key (RealityEngine_CI#692).
+      // `enabled` and `configured` meant "a key is set"; the route no longer
+      // needs one, so they are true, and the key is reported as hasApiKey and
+      // keyConfigured.
+      get {
+        val (reachable, models, error) =
+          try {
+            val req = basicRequest.get(uri"$openAiBaseUrl/models").response(asString)
+            val resp = openAiApiKey.fold(req)(k => req.header("Authorization", s"Bearer $k")).send(sttpBackend)
+            val parsed = resp.body.toOption.flatMap(b => io.circe.parser.parse(b).toOption).getOrElse(Json.Null)
+            val err = parsed.hcursor.downField("error").focus.filter(_.isObject)
+            if (resp.isSuccess && err.isEmpty) (true, parsed, Json.Null)
+            else (false, parsed, err.getOrElse(resp.body.fold(identity, identity).asJson))
+          } catch { case e: Exception => (false, Json.Null, String.valueOf(e.getMessage).asJson) }
+        complete(Json.obj(
+          "enabled"       -> true.asJson,
+          "configured"    -> true.asJson,
+          "baseUrl"       -> openAiBaseUrl.asJson,
+          "model"         -> openAiModel.asJson,
+          "hasApiKey"     -> openAiApiKey.isDefined.asJson,
+          "keyConfigured" -> openAiApiKey.isDefined.asJson,
+          "completionSourceMappingId" -> openAiCompletionSourceMappingId.asJson,
+          "reachable"     -> reachable.asJson,
+          "models"        -> models,
+          "error"         -> error,
+          "dispatchEndpoint" -> "/api/integrations/openai/dispatch".asJson
+        ))
+      }
     },
     path("api" / "integrations" / "openai" / "dispatch") {
       post { entity(as[Json]) { body =>
-        openAiApiKey match {
-          case None =>
-            complete(StatusCodes.BadRequest -> Json.obj("error" -> "OPENAI_API_KEY not configured".asJson))
-          case Some(key) =>
+        {
             val input           = body.hcursor.get[String]("input").orElse(body.hcursor.get[String]("prompt")).getOrElse("")
             val model           = body.hcursor.get[String]("model").getOrElse(openAiModel)
             val sourceMappingId = body.hcursor.get[String]("sourceMappingId").getOrElse(openAiCompletionSourceMappingId)
             val mapping         = sourceMappings.get(sourceMappingId)
             val agentId         = body.hcursor.get[String]("agentId").orElse(body.hcursor.get[String]("agent")).getOrElse("openai")
-            val reqBody = Json.obj(
-              "model" -> model.asJson,
-              "input" -> input.asJson,
-              "text" -> openAiTextFormat(mapping),
-              "metadata" -> Json.obj("sourceMappingId" -> sourceMappingId.asJson, "agent" -> agentId.asJson),
-              "stream" -> false.asJson,
+            val reqBody = PerceptionRoutes.openAiPayload(
+              body, model, input, sourceMappingId, agentId,
+              textFormat = openAiTextFormat(mapping),
+              contract = completionContractPrompt(mapping),
             ).noSpaces
             try {
-              val resp = basicRequest
-                .post(uri"$openAiBaseUrl/responses")
-                .header("Authorization", s"Bearer $key")
+              val req = basicRequest.post(uri"$openAiBaseUrl/responses")
+              val resp = openAiApiKey.fold(req)(k => req.header("Authorization", s"Bearer $k"))
                 .contentType("application/json")
                 .body(reqBody)
                 .response(asString)
@@ -2437,6 +2453,48 @@ class PerceptionRoutes(
 }
 
 object PerceptionRoutes {
+
+  // Model families Ollama refuses `format` for ("structured output is
+  // unavailable"); the same list as the C++, LSP and TypeScript PEs.
+  val NoStructuredOutputModels: Set[String] = Set("nemotron-3-nano")
+  def supportsStructuredOutput(model: String): Boolean =
+    !NoStructuredOutputModels.contains(model.takeWhile(_ != ':'))
+
+  /** The C++ PE's default OpenAI-route instructions (the reference for this
+    * route's payload), used when the request names none. */
+  val OpenAiInstructions: String =
+    "You are a PE-controlled OpenAI adapter. Analyze the trigger envelope and respond as JSON. " +
+    "When committing a PE completion, include a numeric values array matching the configured source mapping."
+
+  /** The Responses API body for POST /api/integrations/openai/dispatch. A
+    * request's own `text`, or an explicit `responseFormatMode`, wins. A model
+    * that cannot take a schema gets no `text` and the completion contract
+    * appended to its instructions, the text the Ollama route appends (owner
+    * ruling 2026-11-01, SURFACE_SPEC.md § Integrations; RealityEngine_CI#693).
+    * Every other model keeps the strict json_schema. */
+  def openAiPayload(body: Json, model: String, input: String, sourceMappingId: String, agentId: String,
+                    textFormat: => Json, contract: => String): Json = {
+    val c = body.hcursor
+    val instructions = c.get[String]("instructions").getOrElse(OpenAiInstructions)
+    val ownText = c.downField("text").focus.filter(_.isObject)
+    val mode = c.get[String]("responseFormatMode").toOption
+    val (text, finalInstructions) =
+      if (ownText.isDefined) (ownText, instructions)
+      else mode match {
+        case Some("json-object") => (Some(Json.obj("format" -> Json.obj("type" -> "json_object".asJson))), instructions)
+        case Some(_)             => (Some(textFormat), instructions)
+        case None if supportsStructuredOutput(model) => (Some(textFormat), instructions)
+        case None                => (None, instructions + contract)
+      }
+    Json.obj(
+      List(
+        "model" -> model.asJson,
+        "instructions" -> finalInstructions.asJson,
+        "input" -> input.asJson,
+        "metadata" -> Json.obj("sourceMappingId" -> sourceMappingId.asJson, "agent" -> agentId.asJson),
+        "stream" -> false.asJson,
+      ) ++ text.map("text" -> _): _*)
+  }
 
   /** The PE's device routes under lane TLS (RealityEngine_CI
     * docs/TRANSPORT_SECURITY.md): the HealthKit bridge on a phone reaches them
