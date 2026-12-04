@@ -2216,7 +2216,9 @@ class Routes(
               resolveMachineId(key).flatMap(engine.getMachine) match {
                 case None => complete(StatusCodes.NotFound -> Json.obj("error" -> Json.fromString("Machine not found")))
                 case Some(live) =>
-                  complete(Json.obj("machine" -> Json.fromString(live.name), "live" -> Json.fromString(declaredDigest(live)),
+                  complete(Json.obj("machine" -> Json.fromString(live.name), "id" -> Json.fromString(live.id),
+                    "notificationCell" -> live.notificationBus.flatMap(live.buses.get).map(r => Json.fromInt(r._1.offset)).getOrElse(Json.Null),
+                    "live" -> Json.fromString(declaredDigest(live)),
                     "prepared" -> Json.arr(spaceRuntime.preparedDigests(live.id).map(Json.fromString): _*)))
               }
             } },

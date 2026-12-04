@@ -316,6 +316,89 @@ class PerceptionRoutes(
           }
         } catch { case _: Exception => None }
     }
+  // ── The mutation Source (SURFACE_SPEC "Re-deployment", #972) ─────────────
+  private final class MutationSource(val id: String) {
+    var machineId = ""
+    var cell = -1
+    var queue = Vector.empty[String]
+    var presenting = false
+    var swapsRefused = 0L
+  }
+  private val mutationSources = scala.collection.mutable.LinkedHashMap.empty[String, MutationSource]
+
+  private def reRefusalStatus(answer: Json): Int = {
+    val e = answer.hcursor.get[String]("error").getOrElse("")
+    if (e == "Machine not found") 404
+    else if (e.startsWith("a clone") || e.startsWith("no prepared form")) 409
+    else if (e.contains("not disjoint") || e.contains("keeps the machine's name")) 422
+    else 400
+  }
+
+  private def reJson(req: sttp.client3.Request[Either[String, String], Any]): Option[Json] =
+    try req.send(sttpBackend).body.fold(Some(_), Some(_)).flatMap(b => io.circe.parser.parse(b).toOption)
+    catch { case _: Exception => None }
+
+  /** POST /api/machines/:id/mutation: the RE names the machine and its
+    * notification cell, then prepares the mutation (the body, unread). */
+  private def acceptMutation(key: String, body: Json): (Int, Json) = {
+    val named = reJson(basicRequest.get(uri"$realityEngineUrl/api/machines".addPath(key, "prepared")).response(asString))
+    named.flatMap(_.hcursor.get[String]("machine").toOption) match {
+      case None => 404 -> Json.obj("error" -> Json.fromString("Machine not found"))
+      case Some(name) =>
+        named.flatMap(_.hcursor.get[Int]("notificationCell").toOption) match {
+          case None => 409 -> Json.obj("error" -> Json.fromString("machine declares no notification cell"))
+          case Some(cell) =>
+            val answer = reJson(basicRequest.post(uri"$realityEngineUrl/api/machines".addPath(key, "prepare"))
+              .body(body.noSpaces).contentType("application/json").response(asString))
+              .getOrElse(Json.obj("error" -> Json.fromString("the RE did not answer")))
+            answer.hcursor.get[String]("digest").toOption match {
+              case None => reRefusalStatus(answer) -> answer
+              case Some(digest) =>
+                val src = mutationSources.synchronized {
+                  val m = mutationSources.getOrElseUpdate(name, {
+                    val h = java.security.MessageDigest.getInstance("SHA-256").digest(name.getBytes("UTF-8"))
+                    new MutationSource("mutation-" + h.map(b => f"${b & 0xff}%02x").mkString.take(16))
+                  })
+                  m.machineId = named.flatMap(_.hcursor.get[String]("id").toOption).getOrElse("")
+                  m.cell = cell
+                  m.queue :+= digest
+                  m
+                }
+                202 -> Json.obj("success" -> Json.True, "machine" -> Json.fromString(name),
+                  "digest" -> Json.fromString(digest), "source" -> Json.fromString(src.id))
+            }
+        }
+    }
+  }
+
+  /** Once per push, after the RE answered step k: a Source that presented in
+    * that step withdraws; queued digests are swapped in acceptance order, the
+    * binding cache entry drops (A3), and the Source presents 1.0 on its cell
+    * in ISRE(k+1). It never writes 0.0: the machine's clearer ends the notice. */
+  private def injectMutations(): Unit = mutationSources.synchronized {
+    mutationSources.foreach { case (name, src) =>
+      if (src.presenting) { engine.removeSource(src.id); src.presenting = false }
+      if (src.queue.nonEmpty) {
+        val results = src.queue.map { digest =>
+          reJson(basicRequest.post(uri"$realityEngineUrl/api/machines".addPath(name, "swap"))
+            .body(Json.obj("digest" -> Json.fromString(digest)).noSpaces).contentType("application/json").response(asString))
+            .exists(_.hcursor.get[Boolean]("success").contains(true))
+        }
+        src.queue = Vector.empty
+        src.swapsRefused += results.count(!_)
+        if (results.contains(true)) {
+          bindingCache.remove(src.machineId)
+          engine.removeSource(src.id)
+          engine.addSource(SensorSourceConfig(
+            id = src.id, name = s"mutation: $name", region = Region(src.cell, 1), active = true,
+            sensorId = src.id, lastValue = Vector(1.0), lastUpdated = Some(System.currentTimeMillis()),
+            ttlMs = 86400000L, origin = Some("mutation")))
+          src.presenting = true
+        }
+      }
+    }
+  }
+
   private def observeCorpus(step: Json): Unit =
     step.hcursor.downField("corpus").get[String]("fingerprint").toOption.filter(_.nonEmpty).foreach { fp =>
       if (bindingCacheFingerprint.getAndSet(fp) != fp) bindingCache.clear()
@@ -881,6 +964,9 @@ class PerceptionRoutes(
         // (ARBITER_CONTRACT.md §4.4b).
         // A re-deployment moves the corpus fingerprint: the binding cache goes with it.
         observeCorpus(parsed)
+        // Step k has committed: the mutation Sources inject here, before
+        // ISRE(k+1) is presented (#972).
+        injectMutations()
         engine.setOsreFoldCells(OsreFold.cellsWithMachine(parsed, machineCorpus.get().foldOperator))
 
         // Consume the Reality Engine's mergeBatch; do not rebuild it.
@@ -1303,6 +1389,10 @@ class PerceptionRoutes(
     },
 
     // ── Machine proxy ────────────────────────────────────────────────────────
+    path("api" / "machines" / Segment / "mutation") { key => post { entity(as[Json]) { body =>
+      val (status, answer) = acceptMutation(key, body)
+      complete(StatusCodes.getForKey(status).getOrElse(StatusCodes.custom(status, "")) -> answer)
+    } } },
     path("api" / "machines") {
       get {
         val req = basicRequest.get(uri"$realityEngineUrl/api/machines").response(asString)
