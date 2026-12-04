@@ -652,7 +652,50 @@ class Routes(
   private def declaredDigest(m: Machine): String =
     Kline.sha256Hex(Kline.jcs(if (m.declared.isObject) m.declared else Json.obj("name" -> Json.fromString(m.name))))
 
+  // ── Each machine's notification edge and clearer, added at load (SURFACE_SPEC
+  // "Re-deployment"; owner, 2026-12-04; RealityEngine_CI#972) ─────────────
+  // The cell is the machine's in <machinesDir>/../domains/mutation-bus-
+  // allocation.json; one it does not name takes the band's lowest free cell.
+  private lazy val notificationAllocation: Option[(Int, Int, scala.collection.mutable.Map[String, Int])] = {
+    val file = new File(new File(machinesDir).getAbsoluteFile.getParentFile, "domains/mutation-bus-allocation.json")
+    if (!file.exists()) None
+    else Try {
+      val j = io.circe.parser.parse(new String(java.nio.file.Files.readAllBytes(file.toPath), "UTF-8")).toOption.get
+      val c = j.hcursor
+      val cells = scala.collection.mutable.Map.empty[String, Int]
+      c.downField("cells").as[Map[String, Int]].getOrElse(Map.empty).foreach { case (n, cell) => cells(n) = cell }
+      println(s"Reality Engine notification cells — ${cells.size} allocated")
+      (c.downField("band").get[Int]("offset").getOrElse(-1), c.downField("band").get[Int]("length").getOrElse(0), cells)
+    }.toOption.filter(_._1 >= 0)
+  }
+
+  private def addNotification(m: Machine): Unit = notificationAllocation.foreach { case (offset, length, cells) =>
+    if (m.cloneOf.isEmpty && m.notificationBus.isEmpty) cells.synchronized {
+      val cell = cells.get(m.name).orElse {
+        val used = cells.values.toSet
+        (offset until offset + length).find(c => !used.contains(c)).map { c => cells(m.name) = c; c }
+      }
+      cell.foreach { a =>
+        val bus = s"mutation/${m.name}"
+        val region = Json.obj("offset" -> Json.fromInt(a), "length" -> Json.fromInt(1))
+        val edge = Json.obj("id" -> Json.fromString(bus), "type" -> Json.fromString("mutation-bus"),
+          "role" -> Json.fromString("notification"), "busInputRegion" -> region, "busOutputRegion" -> region,
+          "synthesized" -> Json.True)
+        val ics = m.metadata.get("interconnections").flatMap(_.asArray).getOrElse(Vector.empty)
+        m.metadata = m.metadata + ("interconnections" -> Json.fromValues(ics :+ edge))
+        m.buses = m.buses + (bus -> (RegionMapping(a, 1), RegionMapping(a, 1)))
+        m.notificationBus = Some(bus)
+        m.addSequence(MachineLoader.loadSequenceFromJson(io.circe.parser.parse(
+          s"""{"id":"mutation-notify-clear","name":"R = a -> !a","bus":${Json.fromString(bus).noSpaces},
+             |"metadata":{"synthesized":true},"events":[{"id":"mutation-notify-a","isInitial":true,
+             |"elements":[{"value":1,"threshold":0.5}],"outputEvents":[{"id":"mutation-notify-not-a","vector":[0]}]}]}""".stripMargin).toOption.get,
+          m.matchAlgorithm))
+      }
+    }
+  }
+
   private def addMachineToSystem(machine: Machine): Unit = {
+    addNotification(machine)
     engine.addMachine(machine)
     if (machine.perceptualMapping.isDefined) {
       spaceRuntime.addMachine(machine)
@@ -2205,6 +2248,8 @@ class Routes(
                           complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("a re-deployed machine needs a perceptualMapping")))
                         case Success(next) =>
                           val digest = declaredDigest(next)
+                          // The same notification cell as the live machine: the name is unchanged.
+                          addNotification(next)
                           spaceRuntime.hold(id, digest, next)
                           complete(Json.obj("success" -> Json.True, "machine" -> Json.fromString(live.name),
                             "from" -> Json.fromString(declaredDigest(live)), "digest" -> Json.fromString(digest)))

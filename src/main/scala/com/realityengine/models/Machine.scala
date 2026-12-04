@@ -18,7 +18,9 @@ class Machine(
   // RealityEngine_CI#357).
   var name:             String,
   val description:      String                    = "",
-  val metadata:         Map[String, Json]         = Map.empty,
+  // A var so the engine can add the notification edge it synthesizes at load
+  // (SURFACE_SPEC "Re-deployment", #972); never the declared form.
+  var metadata:         Map[String, Json]         = Map.empty,
   arbiterRule:          ArbiterRule               = ArbiterRule.PASSTHROUGH,
   var perceptualMapping: Option[PerceptualMapping] = None,
   // Minted identity: `machine-<time-ordered uuid>` (MintedIds, RealityEngine_CI#518, #281).
@@ -71,6 +73,7 @@ class Machine(
   var envelopeId: Option[String] = None
   private def carryIdentity(to: Machine): Unit = {
     to.sourceFile = sourceFile; to.cloneOf = cloneOf; to.assetId = assetId; to.envelopeId = envelopeId
+    to.buses = buses; to.notificationBus = notificationBus
   }
 
   private var sequences: Map[String, CriticalEventSequence] = Map.empty

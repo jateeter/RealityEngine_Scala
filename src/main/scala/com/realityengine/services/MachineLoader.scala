@@ -166,7 +166,7 @@ object MachineLoader {
     machine
   }
 
-  private def loadSequenceFromJson(sj: Json, matchAlgo: ComparatorType): CriticalEventSequence = {
+  private[realityengine] def loadSequenceFromJson(sj: Json, matchAlgo: ComparatorType): CriticalEventSequence = {
     val sc   = sj.hcursor
     val seqId = sc.get[String]("id").getOrElse(UUID.randomUUID().toString)
     val name  = sc.get[String]("name").getOrElse("unnamed")
