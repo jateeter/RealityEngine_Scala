@@ -43,7 +43,10 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
     try new String(Files.readAllBytes(Paths.get(secretsDir + name)), StandardCharsets.UTF_8).linesIterator.nextOption().getOrElse("").trim
     catch { case _: Exception => "" }
 
-  private def lifecycleUrl: String = sys.env.getOrElse("LIFECYCLE_URL", "").reverse.dropWhile(_ == '/').reverse
+  // LIFECYCLE_URL, else the address startUniverse.sh --assets writes beside the
+  // keys (lifecycle-starter.url), read at use: the stack starts after the PEs.
+  private def lifecycleUrl: String =
+    sys.env.get("LIFECYCLE_URL").filter(_.nonEmpty).getOrElse(readKey("lifecycle-starter.url")).reverse.dropWhile(_ == '/').reverse
 
   private def parse(body: Either[String, String]): Json =
     io.circe.parser.parse(body.fold(identity, identity)).getOrElse(Json.Null)
