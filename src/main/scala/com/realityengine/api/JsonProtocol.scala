@@ -156,9 +156,12 @@ object JsonProtocol {
       // The key the batch is ordered by, on the wire so a consumer can verify
       // the order it is told to rely on (SURFACE_SPEC, "Merge batch").
       "machineName" -> Json.fromString(op.machineName),
+      "outputMergeTransformation" -> Json.fromString(op.outputMergeTransformation),
       "sequenceIds" -> op.sequenceIds.asJson,
       "values"      -> op.values.asJson,
-      "provenance"  -> op.provenance.asJson
+      "provenance"  -> op.provenance.asJson,
+      // Filled by the route from the K-line tracker; [] with capture off.
+      "klines"      -> Json.arr()
     )
     val withGov = op.governance.fold(base)(g => base.mapObject(_.add("governance", g.asJson)))
     op.deprecation.fold(withGov)(d => withGov.mapObject(_.add("deprecation", d.asJson)))

@@ -242,13 +242,22 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     klines.longestPath = KlineTracker.longestPath(now.values)
     fingerprintFor = now
   }
-  private def captureKlines(step: Long, commit: Long, sim: SimulationStep, isre: TrajectoryEntry, osre: TrajectoryEntry): Unit =
+  private def captureKlines(step: Long, commit: Long, sim: SimulationStep, isre: TrajectoryEntry, osre: TrajectoryEntry): Unit = {
+    // The step reports its corpus whatever capture says (#972).
+    try refreshCorpusFacts() catch { case e: Throwable => klineFailed(e) }
     if (klines.capture) {
       try {
-        refreshCorpusFacts()
         klines.onStep(step, commit, sim, machines.values, isre, osre, corpusFingerprint)
       } catch { case e: Throwable => klineFailed(e) }
     }
+  }
+
+  /** What step `step` reports beside its clock (SURFACE_SPEC 1.3.0, #972): the
+    * corpus fingerprint, whether capture is on, and the step's K-line delta. */
+  def stepFacts(step: Long): (String, Boolean, Option[KlineTracker#StepDelta]) = stepLock.synchronized {
+    val t = klines
+    (corpusFingerprint, t.capture, if (t.capture) t.deltaFor(step) else None)
+  }
   private def klineFailed(e: Throwable): Unit = {
     System.err.println(s"K-line capture stopped: $e")
     klines.capture = false
@@ -719,6 +728,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
           region      = RegionMapping(mapping.output.offset, mapping.output.length),
           machineId   = machine.id,
           machineName = machine.name,
+          outputMergeTransformation = machine.outputMergeTransformation,
           sequenceIds = sequenceIds,
           values      = values,
           provenance  = provenance,

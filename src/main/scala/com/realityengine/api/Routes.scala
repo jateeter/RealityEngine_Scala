@@ -692,11 +692,42 @@ class Routes(
   /** A committed step's reply with its clock, so a PE can key what it records
     * by the RE's (instance, commit) (SURFACE_SPEC "Identity, clock and parity"). */
   private def withStepClock(stepJson: Json, stepNumber: Long): Json =
-    spaceRuntime.clockForStep(stepNumber) match {
+    withStepFacts(spaceRuntime.clockForStep(stepNumber) match {
       case Some((lamport, commit)) =>
         stepJson.mapObject(_.add("clock", clockJson(spaceRuntime.instanceUuid, lamport, commit, stepNumber)))
       case None => stepJson
+    }, stepNumber)
+
+  /** What the step reports beside its clock (SURFACE_SPEC 1.3.0, #972): the
+    * corpus it ran under, its K-line delta, what was re-deployed before it, and
+    * on each merge entry the K-lines that asserted it. */
+  private def withStepFacts(stepJson: Json, stepNumber: Long): Json = {
+    val (fingerprint, capture, delta) = spaceRuntime.stepFacts(stepNumber)
+    val asserted = delta.map(_.asserted).getOrElse(Map.empty[(String, String), String])
+    val klinesJson =
+      if (!capture) Json.Null
+      else Json.obj(
+        "opened"       -> Json.arr(delta.map(_.opened).getOrElse(Vector.empty): _*),
+        "closed"       -> Json.arr(delta.map(_.closed).getOrElse(Vector.empty): _*),
+        "sustainEnded" -> Json.arr(delta.map(_.sustainEnded).getOrElse(Vector.empty).map(Json.fromString): _*))
+    stepJson.mapObject { o =>
+      val batch = o("mergeBatch").flatMap(_.asArray).map { ops =>
+        Json.fromValues(ops.map { op =>
+          val c = op.hcursor
+          val machine = c.get[String]("machineName").getOrElse("")
+          val ids = c.get[List[String]]("sequenceIds").getOrElse(Nil).flatMap(s => asserted.get((machine, s)))
+            .distinct.sortWith(Kline.bytesLess)
+          op.mapObject(_.add("klines", Json.arr(ids.map(Json.fromString): _*)))
+        })
+      }
+      val withBatch = batch.fold(o)(b => o.add("mergeBatch", b))
+      withBatch
+        .add("corpus", Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"),
+                                "fingerprint" -> Json.fromString(fingerprint)))
+        .add("klines", klinesJson)
+        .add("redeployed", Json.arr())
     }
+  }
 
   /** Records as GET /api/arbitration lists them. `canonical` is the retention
     * mode (RealityEngine_CI#296): records by cell, contributions by

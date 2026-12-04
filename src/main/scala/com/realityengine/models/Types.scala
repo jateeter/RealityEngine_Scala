@@ -239,6 +239,10 @@ case class MergeOperation(
     * corpus does not declare an id for, so sorting on that gave three runtimes
     * three orders over identical content (RealityEngine_CI#374). */
   machineName: String,
+  /** The transformation the fold applied to produce `values`, so a PE folds
+    * without a copy of the machine catalog (SURFACE_SPEC "What each entry
+    * reports about its fold"; RealityEngine_CI#972). */
+  outputMergeTransformation: String = "or",
   sequenceIds: List[String],
   values:      Vector[Double],
   provenance:  List[String]            = Nil,
