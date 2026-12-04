@@ -135,8 +135,30 @@ object MachineLoader {
     machine.outputMergeTransformation =
       OutputMergeTransformation.normalise(m.get[String]("outputMergeTransformation").toOption)
 
+    // mutation-bus interconnections (SURFACE_SPEC "Re-deployment", #972).
+    metadataBase.get("interconnections").flatMap(_.asArray).getOrElse(Vector.empty).foreach { ic =>
+      val c = ic.hcursor
+      if (c.get[String]("type").toOption.contains("mutation-bus")) {
+        val busId = c.get[String]("id").getOrElse("")
+        def region(k: String) = for {
+          o <- c.downField(k).get[Int]("offset").toOption
+          l <- c.downField(k).get[Int]("length").toOption
+        } yield RegionMapping(o, l)
+        (region("busInputRegion"), region("busOutputRegion")) match {
+          case (Some(in), Some(out)) if busId.nonEmpty =>
+            machine.buses = machine.buses + (busId -> (in, out))
+            if (c.get[String]("role").toOption.contains("notification")) machine.notificationBus = Some(busId)
+          case _ =>
+            throw new IllegalArgumentException("mutation-bus interconnection needs id, busInputRegion and busOutputRegion")
+        }
+      }
+    }
     m.downField("sequences").as[Vector[Json]].getOrElse(Vector.empty).foreach { sj =>
-      machine.addSequence(loadSequenceFromJson(sj, matchAlgo))
+      val seq = loadSequenceFromJson(sj, matchAlgo)
+      seq.bus.foreach { b =>
+        if (!machine.buses.contains(b)) throw new IllegalArgumentException(s"sequence ${seq.id} binds unknown bus $b")
+      }
+      machine.addSequence(seq)
     }
     // The declared form, for the corpus fingerprint (#603).
     machine.declared = m.focus.map(_.mapObject(_.remove("id"))).getOrElse(Json.Null)
@@ -153,6 +175,7 @@ object MachineLoader {
     seq.schemaVersion = sc.get[String]("schemaVersion").toOption
     seq.deprecatedAt  = sc.get[String]("deprecatedAt").toOption
     seq.replacedBy    = sc.get[String]("replacedBy").toOption
+    seq.bus           = sc.get[String]("bus").toOption
 
     val vectorsJson = sc.downField("events").as[Vector[Json]].getOrElse(Vector.empty)
 

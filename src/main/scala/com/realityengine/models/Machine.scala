@@ -29,6 +29,10 @@ class Machine(
     * ingestion assigns (no `id`): the corpus fingerprint's input
     * (RealityEngine_CI#603). Json.Null for a machine built in code. */
   var declared: Json = Json.Null
+  /** mutation-bus interconnections by id: (busInputRegion, busOutputRegion),
+    * and the notification one's id (SURFACE_SPEC "Re-deployment", #972). */
+  var buses: Map[String, (RegionMapping, RegionMapping)] = Map.empty
+  var notificationBus: Option[String] = None
   // How this machine folds its collection of potential outputs into the one
   // output the Reality Engine presents to the PE. Declared per machine
   // (`outputMergeTransformation`, default "or"), read when the machine is
@@ -147,7 +151,10 @@ class Machine(
   def processInput(
     inputVector:            Vector[Double],
     matchAlgorithmOverride: Option[ComparatorType] = None,
-    audit:                  Boolean                = true
+    audit:                  Boolean                = true,
+    // A bus-bound CES transitions on its bus's input (zeros when absent), and
+    // its outputs stay out of the arbiter and the fold (#972).
+    busInputs:              Map[String, Vector[Double]] = Map.empty
   ): MachineTransitionResult = {
     // transitionsInhibited: accept the Universal Reality Event and do not pass
     // it forward (SURFACE_SPEC.md). The event is ADMITTED — this is not a
@@ -182,16 +189,24 @@ class Machine(
         cloned
       } else seq
 
-      val sr = ownSeq.transition(inputVector, matchAlgorithmOverride)
-      seqResultsBuffer(seqId)  = sr
-      seqOutputsBuffer(seqId)  = sr.assertedOutputs
-      if (audit) auditSequence(seqId, sr)
+      ownSeq.bus match {
+        case Some(b) =>
+          val in = busInputs.getOrElse(b, Vector.fill(buses.get(b).map(_._1.length).getOrElse(0))(0.0))
+          val sr = ownSeq.transition(in, matchAlgorithmOverride)
+          seqResultsBuffer(seqId) = sr
+          if (audit) auditSequence(seqId, sr)
+        case None =>
+          val sr = ownSeq.transition(inputVector, matchAlgorithmOverride)
+          seqResultsBuffer(seqId)  = sr
+          seqOutputsBuffer(seqId)  = sr.assertedOutputs
+          if (audit) auditSequence(seqId, sr)
+      }
     }
 
     // Once all sequences have been materialised the clone is fully owned.
     if (isCow) { isCow = false; cowBase = Map.empty }
 
-    val decision = arbiter.arbitrate(seqOutputsBuffer.toMap, seqResultsBuffer.size)
+    val decision = arbiter.arbitrate(seqOutputsBuffer.toMap, seqOutputsBuffer.size)
 
     // The fold, alongside the arbiter's pick. Same inputs the step folds —
     // every asserted output, in the arbiter's canonical ascending-id order —

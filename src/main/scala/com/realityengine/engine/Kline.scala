@@ -1199,6 +1199,26 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     persist(out)
   }
 
+  /** A re-deployment swapped in at the boundary after the last committed step
+    * (SURFACE_SPEC "Re-deployment", #972): the open K-lines of the changed
+    * sequences (changed or removed) close interrupted "machine-redeployed" and
+    * their sustains end. A removed sequence's active events leave the active
+    * list; a changed one's stay, so an `entry` opens on them at the next step. */
+  def onMachineRedeployed(machineName: String, changed: Set[String], removed: Set[String]): Unit =
+    if (capture && changed.nonEmpty) {
+      beginIfPending()
+      def hit(m: String, s: String) = m == machineName && changed.contains(s)
+      val (gone, keep) = open.partition(k => hit(k.machine, k.sequence))
+      val (sGone, sKeep) = sustain.partition(s => hit(s.machine, s.sequence))
+      open = gone; sustain = sGone
+      val out = closeAll("machine-redeployed")
+      open = keep; sustain = sKeep
+      carries = carries.filterNot(c => hit(c.machine, c.sequence))
+      dropDeadChains()
+      current.get(machineName).foreach(l => current(machineName) = l.filterNot(a => removed.contains(a.sequence)))
+      persist(out)
+    }
+
   private def checkpointJson: Json = Json.obj(
     "format" -> Json.fromString("re-kline-open/2"), "step" -> Json.fromLong(lastStep), "commit" -> Json.fromLong(lastCommit),
     "fingerprint" -> Json.fromString(fingerprint),

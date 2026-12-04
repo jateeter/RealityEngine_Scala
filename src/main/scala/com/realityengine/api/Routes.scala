@@ -644,6 +644,14 @@ class Routes(
         complete(Json.obj("cloneId" -> Json.fromString(cloneId), "block" -> c.blockJson, "generation" -> Json.fromLong(next)))
     }
 
+  /** A route's :id is a machine id or its corpus name (SURFACE_SPEC "Re-deployment"). */
+  private def resolveMachineId(key: String): Option[String] =
+    engine.getMachine(key).map(_.id).orElse(engine.getAllMachines.find(_.name == key).map(_.id))
+
+  /** The machine's line hash in sha256/resident-declared-v1. */
+  private def declaredDigest(m: Machine): String =
+    Kline.sha256Hex(Kline.jcs(if (m.declared.isObject) m.declared else Json.obj("name" -> Json.fromString(m.name))))
+
   private def addMachineToSystem(machine: Machine): Unit = {
     engine.addMachine(machine)
     if (machine.perceptualMapping.isDefined) {
@@ -725,7 +733,7 @@ class Routes(
         .add("corpus", Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"),
                                 "fingerprint" -> Json.fromString(fingerprint)))
         .add("klines", klinesJson)
-        .add("redeployed", Json.arr())
+        .add("redeployed", Json.arr(spaceRuntime.redeployedFor(stepNumber): _*))
     }
   }
 
@@ -2178,6 +2186,56 @@ class Routes(
                 }
               )
             },
+            // Re-deployment (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972).
+            path(Segment / "prepare") { key => post { entity(as[Json]) { body =>
+              resolveMachineId(key) match {
+                case None => complete(StatusCodes.NotFound -> Json.obj("error" -> Json.fromString("Machine not found")))
+                case Some(id) if cloneSpace.isClone(id) => cloneRefused
+                case Some(id) =>
+                  val live = engine.getMachine(id).get
+                  body.hcursor.downField("form").focus.filter(_.isObject) match {
+                    case None => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("body needs a form")))
+                    case Some(form) =>
+                      Try(MachineLoader.loadFromJson(form.noSpaces, Some(id))) match {
+                        case Failure(e: com.realityengine.services.NotDisjoint) => complete(StatusCodes.UnprocessableEntity -> notDisjointJson(e))
+                        case Failure(e) => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString(e.getMessage)))
+                        case Success(next) if next.name != live.name =>
+                          complete(StatusCodes.UnprocessableEntity -> Json.obj("error" -> Json.fromString("a re-deployment keeps the machine's name")))
+                        case Success(next) if next.perceptualMapping.isEmpty =>
+                          complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("a re-deployed machine needs a perceptualMapping")))
+                        case Success(next) =>
+                          val digest = declaredDigest(next)
+                          spaceRuntime.hold(id, digest, next)
+                          complete(Json.obj("success" -> Json.True, "machine" -> Json.fromString(live.name),
+                            "from" -> Json.fromString(declaredDigest(live)), "digest" -> Json.fromString(digest)))
+                      }
+                  }
+              }
+            } } },
+            path(Segment / "prepared") { key => get {
+              resolveMachineId(key).flatMap(engine.getMachine) match {
+                case None => complete(StatusCodes.NotFound -> Json.obj("error" -> Json.fromString("Machine not found")))
+                case Some(live) =>
+                  complete(Json.obj("machine" -> Json.fromString(live.name), "live" -> Json.fromString(declaredDigest(live)),
+                    "prepared" -> Json.arr(spaceRuntime.preparedDigests(live.id).map(Json.fromString): _*)))
+              }
+            } },
+            path(Segment / "swap") { key => post { entity(as[Json]) { body =>
+              val digest = body.hcursor.get[String]("digest").getOrElse("")
+              resolveMachineId(key) match {
+                case None => complete(StatusCodes.NotFound -> Json.obj("error" -> Json.fromString("Machine not found")))
+                case Some(_) if digest.isEmpty => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("body needs a digest")))
+                case Some(id) =>
+                  spaceRuntime.swap(id, digest, declaredDigest) match {
+                    case Left((code, msg)) => complete(StatusCodes.custom(code, msg) -> Json.obj("error" -> Json.fromString(msg)))
+                    case Right((name, from, to)) =>
+                      // The machine registry's copy follows the running one.
+                      spaceRuntime.runningMachine(id).foreach { n => engine.removeMachine(id); engine.addMachine(n) }
+                      complete(Json.obj("success" -> Json.True, "machine" -> Json.fromString(name),
+                        "from" -> Json.fromString(from), "to" -> Json.fromString(to)))
+                  }
+              }
+            } } },
             path(Segment / "process") { id => post { entity(as[Json]) { body =>
               val vec = body.hcursor.downField("inputEvent").as[Vector[Double]].getOrElse(Vector.empty)
               onComplete(engine.processMachineInput(id, vec)) {

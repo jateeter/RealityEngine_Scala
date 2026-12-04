@@ -23,6 +23,10 @@ class CriticalEventSequence(
   var schemaVersion: Option[String]    = None
   var deprecatedAt:  Option[String]    = None
   var replacedBy:    Option[String]    = None
+  /** The mutation-bus interconnection this CES is bound to: it reads that
+    * edge's busInputRegion and writes its busOutputRegion instead of the
+    * machine's mapping (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972). */
+  var bus:           Option[String]    = None
 
   // Pre-allocated transition buffers — cleared and reused each transition() call
   // to avoid allocating new ListBuffers on every hot-path invocation.
@@ -229,6 +233,7 @@ class CriticalEventSequence(
     c.schemaVersion = schemaVersion
     c.deprecatedAt  = deprecatedAt
     c.replacedBy    = replacedBy
+    c.bus           = bus
     c
   }
 
@@ -239,7 +244,8 @@ class CriticalEventSequence(
     val lifecycleFields: Seq[(String, Json)] = Seq(
       schemaVersion.map("schemaVersion" -> Json.fromString(_)),
       deprecatedAt.map("deprecatedAt"   -> Json.fromString(_)),
-      replacedBy.map("replacedBy"       -> Json.fromString(_))
+      replacedBy.map("replacedBy"       -> Json.fromString(_)),
+      bus.map("bus"                     -> Json.fromString(_))
     ).flatten
     Json.fromFields(Seq(
       "id"               -> Json.fromString(id),

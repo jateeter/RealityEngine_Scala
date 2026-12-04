@@ -118,12 +118,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   def addMachine(machine: Machine): Unit = machinesLock.synchronized {
     require(machine.perceptualMapping.isDefined,
       s"Machine ${machine.name} does not have a perceptual mapping")
-    val mapping  = machine.perceptualMapping.get
-    val required = math.max(
-      mapping.input.offset  + mapping.input.length,
-      mapping.output.offset + mapping.output.length,
-    )
-    perceptualSpace.growTo(required)
+    perceptualSpace.growTo(requiredFor(machine))
     unregisterComposeSubscriptions(machine.id)
     machines = machines + (machine.id -> machine)
     registerComposeSubscriptions(machine)
@@ -243,8 +238,11 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     fingerprintFor = now
   }
   private def captureKlines(step: Long, commit: Long, sim: SimulationStep, isre: TrajectoryEntry, osre: TrajectoryEntry): Unit = {
-    // The step reports its corpus whatever capture says (#972).
+    // The step reports its corpus whatever capture says (#972), and the
+    // re-deployments swapped in before it.
     try refreshCorpusFacts() catch { case e: Throwable => klineFailed(e) }
+    redeployedAt = (step, pendingRedeployed.sortBy(_.hcursor.get[String]("machine").getOrElse(""))(Ordering.fromLessThan(Kline.bytesLess)))
+    pendingRedeployed = Vector.empty
     if (klines.capture) {
       try {
         klines.onStep(step, commit, sim, machines.values, isre, osre, corpusFingerprint)
@@ -257,6 +255,10 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   def stepFacts(step: Long): (String, Boolean, Option[KlineTracker#StepDelta]) = stepLock.synchronized {
     val t = klines
     (corpusFingerprint, t.capture, if (t.capture) t.deltaFor(step) else None)
+  }
+  def runningMachine(id: String): Option[Machine] = machines.get(id)
+  def redeployedFor(step: Long): Vector[Json] = stepLock.synchronized {
+    if (redeployedAt._1 == step) redeployedAt._2 else Vector.empty
   }
   private def klineFailed(e: Throwable): Unit = {
     System.err.println(s"K-line capture stopped: $e")
@@ -482,7 +484,83 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     reset()
   }
 
+  private def requiredFor(machine: Machine): Int = {
+    val mapping = machine.perceptualMapping.get
+    (Seq(mapping.input.offset + mapping.input.length, mapping.output.offset + mapping.output.length) ++
+      machine.buses.values.flatMap { case (in, out) => Seq(in.offset + in.length, out.offset + out.length) }).max
+  }
+
+  // ── Re-deployment (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972) ─────
+  // Prepared forms by machine id, in arrival order; the swaps the next committed
+  // step reports.
+  private val preparedLock = new Object
+  private var prepared = Map.empty[String, Vector[(String, Machine)]]
+  private var pendingRedeployed = Vector.empty[Json]
+  private var redeployedAt: (Long, Vector[Json]) = (-2L, Vector.empty)
+
+  def hold(id: String, digest: String, next: Machine): Unit = preparedLock.synchronized {
+    val held = prepared.getOrElse(id, Vector.empty)
+    if (!held.exists(_._1 == digest)) prepared = prepared + (id -> (held :+ (digest -> next)))
+  }
+  def preparedDigests(id: String): Vector[String] = preparedLock.synchronized(prepared.getOrElse(id, Vector.empty).map(_._1))
+
+  /** The swap: under stepLock, so it lands between two steps. Each event of the
+    * prepared form takes its activity from the live machine by sequence and
+    * event id (new ones at rest); the changed CESs' K-lines close; the machine
+    * is replaced in one assignment. Left(status, message) when it cannot be. */
+  def swap(id: String, digest: String, digestOf: Machine => String): Either[(Int, String), (String, String, String)] =
+    stepLock.synchronized {
+      val next = preparedLock.synchronized {
+        val held = prepared.getOrElse(id, Vector.empty)
+        held.find(_._1 == digest).map { found =>
+          val rest = held.filterNot(_._1 == digest)
+          prepared = if (rest.isEmpty) prepared - id else prepared + (id -> rest)
+          found._2
+        }
+      }
+      (next, machines.get(id)) match {
+        case (None, _) => Left(409 -> s"no prepared form $digest")
+        case (_, None) => Left(409 -> "Machine not running")
+        case (Some(n), Some(live)) =>
+          def forms(m: Machine): Map[String, String] =
+            m.declared.hcursor.downField("sequences").as[Vector[Json]].getOrElse(Vector.empty)
+              .map(sj => sj.hcursor.get[String]("id").getOrElse("") -> Kline.jcs(sj)).toMap
+          val (liveForms, nextForms) = (forms(live), forms(n))
+          val removed = liveForms.keySet -- nextForms.keySet
+          val changed = removed ++ nextForms.collect { case (sid, f) if liveForms.get(sid).exists(_ != f) => sid }
+          n.getAllSequences.foreach { seq =>
+            val old = live.getSequence(seq.id)
+            seq.getAllVectors.foreach { ev =>
+              old.flatMap(_.getVector(ev.id)) match {
+                case Some(o) =>
+                  if (o.isActive) ev.setActive(o.provenanceChain.dropRight(1)) else ev.clearActive()
+                  if (o.wasJustMatched) ev.setWasJustMatched() else ev.clearWasJustMatched()
+                case None =>
+                  if (ev.isInitial) ev.setActive() else ev.clearActive()
+                  ev.clearWasJustMatched()
+              }
+            }
+          }
+          n.outputMergeLocked = live.outputMergeLocked
+          n.sourceFile = live.sourceFile
+          try klines.onMachineRedeployed(live.name, changed, removed) catch { case e: Throwable => klineFailed(e) }
+          machinesLock.synchronized {
+            perceptualSpace.growTo(requiredFor(n))
+            unregisterComposeSubscriptions(id)
+            machines = machines + (id -> n)  // the pointer swap
+            registerComposeSubscriptions(n)
+            rebuildEdgeCache()
+          }
+          val (from, to) = (digestOf(live), digestOf(n))
+          pendingRedeployed :+= Json.obj("machine" -> Json.fromString(n.name), "from" -> Json.fromString(from),
+                                         "to" -> Json.fromString(to))
+          Right((n.name, from, to))
+      }
+    }
+
   def reset(): Unit = stepLock.synchronized {
+    // A reset releases every prepared re-deployment (#972).
+    preparedLock.synchronized { prepared = Map.empty }
     // Open K-lines close `interrupted` (reset) at the last committed step (#603).
     try klines.onReset() catch { case e: Throwable => klineFailed(e) }
     // Step numbers restart, so the completion point does too (#375).
@@ -598,7 +676,8 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       implicit val ec: scala.concurrent.ExecutionContext = ArbiterParallelism.ec
       Await.result(
         Future.sequence(mappedMachines.map { m =>
-          Future(m.id -> m.processInput(inputSnapshots(m.id), matchOverride, audit = false))
+          Future(m.id -> m.processInput(inputSnapshots(m.id), matchOverride, audit = false,
+            busInputs = m.buses.map { case (b, (in, out)) => b -> perceptualSpace.extractMachineInput(PerceptualMapping(in, out)) }))
         }),
         Duration.Inf
       ).toMap
@@ -630,10 +709,43 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       // corpus machines are PASSTHROUGH, under which the gate and the emptiness
       // check coincide, so this closes a latent divergence without moving a
       // corpus result.
+      // A bus-bound CES presents on its bus's output region, as an entry of its
+      // own folded under `or`, whatever the machine's own CESs did
+      // (SURFACE_SPEC "Re-deployment", #972).
+      val busOf = machine.getAllSequences.flatMap(s => s.bus.map(s.id -> _)).toMap
+      busOf.values.toList.distinct.sorted.foreach { b =>
+        val outs = transition.sequenceResults.toList.sortBy(_._1)
+          .filter { case (seqId, _) => busOf.get(seqId).contains(b) }
+          .flatMap { case (seqId, sr) => sr.assertedOutputs.map(seqId -> _) }
+        for {
+          (_, out) <- machine.buses.get(b)
+          if outs.nonEmpty
+          folded   <- OutputMergeTransformation.fold(outs.map(_._2.vector), OutputMergeTransformation.Or, None)
+        } {
+          val busOp = MergeOperation(
+            region      = out,
+            machineId   = machine.id,
+            machineName = machine.name,
+            outputMergeTransformation = OutputMergeTransformation.Or,
+            sequenceIds = outs.map(_._1).distinct.sorted,
+            values      = folded,
+            provenance  = outs.flatMap(_._2.provenance).distinct)
+          mergeOps += busOp
+          var i = 0
+          while (i < folded.length && i < out.length) {
+            contributions += Arbiter.Contribution(
+              cell = out.offset + i, value = folded(i), provider = "machine", originId = machine.id,
+              cesId = Some(busOp.sequenceIds.mkString(",")), outputVectorId = None, ragStatusCode = None)
+            i += 1
+          }
+        }
+      }
+
       val contributors: List[(String, OutputVector)] =
         if (transition.arbiterMetadata.shouldOutput)
           transition.sequenceResults.toList.sortBy(_._1).flatMap {
-            case (seqId, sr) => sr.assertedOutputs.map(seqId -> _)
+            case (seqId, sr) if !busOf.contains(seqId) => sr.assertedOutputs.map(seqId -> _)
+            case _ => Nil
           }
         else Nil
 
