@@ -290,37 +290,36 @@ class PerceptionRoutes(
   private def truthyEnv(v: String): Boolean = Set("1", "true", "TRUE", "yes", "YES").contains(v)
   private val triggersEnabled = sys.env.get("TRIGGERS_ENABLED").exists(truthyEnv)
 
-  // ── Machine catalog (trigger dispatch) ────────────────────────────────────
-  // A read-through cache of the RE's machine list, which dispatch reads to
-  // resolve a merge entry's machine. machineCatalogRefreshedAt is 0 until the
-  // first successful fetch, so 0 is an unambiguous never-loaded marker
-  // (droppedCatalogCold, RealityEngine_LSP#63). Warm-up retries on a backoff
-  // until that first fetch lands -- the PE usually starts before its RE is
-  // listening -- then refreshes every 60 s, as LSP does.
-  private val machineCatalog            = new AtomicReference[Map[String, Json]](Map.empty)
-  private val machineCatalogRefreshedAt = new java.util.concurrent.atomic.AtomicLong(0L)
-  private def refreshMachineCatalog(): Boolean =
-    try {
-      val resp = basicRequest.get(uri"$realityEngineUrl/api/machines").response(asString).send(sttpBackend)
-      val machines = if (resp.isSuccess)
-        resp.body.toOption.flatMap(b => io.circe.parser.parse(b).toOption)
-          .flatMap(j => j.hcursor.downField("machines").as[Vector[Json]].toOption.orElse(j.as[Vector[Json]].toOption))
-      else None
-      machines.exists { ms =>
-        machineCatalog.set(ms.flatMap(m => m.hcursor.get[String]("id").toOption.filter(_.nonEmpty).map(_ -> m)).toMap)
-        machineCatalogRefreshedAt.set(System.currentTimeMillis())
-        true
-      }
-    } catch { case _: Exception => false }
-  if (triggersEnabled) {
-    val t = new Thread(() => {
-      var delay = 100L
-      while (!refreshMachineCatalog()) { Thread.sleep(delay); delay = math.min(delay * 2, 5000L) }
-      while (true) { Thread.sleep(60000L); refreshMachineCatalog() }
-    }, "machine-catalog-refresher")
-    t.setDaemon(true)
-    t.start()
-  }
+  // ── Binding cache (trigger dispatch) ──────────────────────────────────────
+  // Option A (RealityEngine_CI#972): no copy of the RE's machine catalog. One
+  // entry per machine that a governed merge entry has needed, filled by
+  // GET /api/machines/:id on the RE the first time, never the corpus. The whole
+  // cache drops when the step's corpus fingerprint moves, until the
+  // per-machine re-deployment notice (B2). machineCatalog* report it
+  // (SURFACE_SPEC "Trigger status").
+  private val bindingCache            = scala.collection.concurrent.TrieMap.empty[String, Json]
+  private val bindingCacheFilledAt    = new java.util.concurrent.atomic.AtomicLong(0L)
+  private val bindingCacheFingerprint = new AtomicReference[String]("")
+  /** None: the RE could not be asked. Some(None): it does not hold the machine. */
+  private def lookupMachine(machineId: String): Option[Option[Json]] =
+    bindingCache.get(machineId) match {
+      case Some(m) => Some(Some(m))
+      case None =>
+        try {
+          val resp = basicRequest.get(uri"$realityEngineUrl/api/machines".addPath(machineId)).response(asString).send(sttpBackend)
+          if (resp.code.code == 404) Some(None)
+          else if (!resp.isSuccess) None
+          else resp.body.toOption.flatMap(b => io.circe.parser.parse(b).toOption)
+                 .flatMap(_.hcursor.downField("machine").focus.filter(_.isObject)) match {
+            case Some(m) => bindingCache.put(machineId, m); bindingCacheFilledAt.set(System.currentTimeMillis()); Some(Some(m))
+            case None    => Some(None)
+          }
+        } catch { case _: Exception => None }
+    }
+  private def observeCorpus(step: Json): Unit =
+    step.hcursor.downField("corpus").get[String]("fingerprint").toOption.filter(_.nonEmpty).foreach { fp =>
+      if (bindingCacheFingerprint.getAndSet(fp) != fp) bindingCache.clear()
+    }
 
   private val hkScope = new HealthKitScope
 
@@ -341,7 +340,7 @@ class PerceptionRoutes(
     mode             = triggerDispatchMode,
     graphqlEndpoint  = triggerGraphqlEndpoint,
     realityEngineUrl = realityEngineUrl,
-    catalog          = () => (machineCatalog.get(), machineCatalogRefreshedAt.get()),
+    lookup           = lookupMachine,
     semanticsBase    = name => SemanticMetrics.baseIriFor(Some(name)),
     onSemantics      = (joined, escalation) => SemanticMetrics.recordDispatch(joined, escalation),
   )
@@ -880,6 +879,8 @@ class PerceptionRoutes(
         }
         // The OSRE cells this push produced, read before the reply is narrowed
         // (ARBITER_CONTRACT.md §4.4b).
+        // A re-deployment moves the corpus fingerprint: the binding cache goes with it.
+        observeCorpus(parsed)
         engine.setOsreFoldCells(OsreFold.cellsWithMachine(parsed, machineCorpus.get().foldOperator))
 
         // Consume the Reality Engine's mergeBatch; do not rebuild it.
@@ -899,17 +900,9 @@ class PerceptionRoutes(
         // RealityEngine_CI#154 one level up: the PE recomputing something the RE
         // is authoritative for, and losing information doing it.
         //
-        // The reconstruction is kept ONLY as a fallback for a Reality Engine
-        // that predates the fold move and sends no batch. That is a genuine
-        // mixed-version case, not a silent default: a current RE always sends
-        // one, so this arm should never be taken against a matching stack.
-        val machineResults = parsed.hcursor.downField("machineResults").focus.getOrElse(Json.Null)
-        val reSuppliedBatch = parsed.hcursor.downField("mergeBatch").focus.exists(!_.isNull)
-        val withMergeBatch =
-          if (reSuppliedBatch) parsed
-          else parsed.deepMerge(Json.obj(
-            "mergeBatch" -> Json.arr(VectorAggregator.mergeBatch(machineResults, machineCorpus.get()): _*)
-          ))
+        // The reconstruction this used to keep, for an RE that sent no batch, is
+        // gone with the catalog copy (option A, #972): every current RE sends one.
+        val withMergeBatch = parsed
         // Narrowed after the aggregation and the dispatch/audit passes above,
         // so asking for less never means the engine did less — only that it
         // reported less. Before the redaction, because the selector is defined
@@ -2225,7 +2218,7 @@ class PerceptionRoutes(
     // Shape settled 3-of-3 (SURFACE_SPEC.md, Dispatch surface shapes).
     path("api" / "triggers" / "status") {
       get {
-        val refreshedAt = machineCatalogRefreshedAt.get()
+        val refreshedAt = bindingCacheFilledAt.get()
         complete(Json.obj(
           "participation"             -> (if (triggersEnabled) "active" else "not-active").asJson,
           "enabled"                   -> triggersEnabled.asJson,
@@ -2240,7 +2233,7 @@ class PerceptionRoutes(
           "dispatchErrors"            -> triggerDispatcher.dispatchErrors.asJson,
           "machineCatalogCold"        -> (refreshedAt == 0L).asJson,
           "machineCatalogRefreshedAt" -> refreshedAt.asJson,
-          "machineCatalogSize"        -> machineCatalog.get().size.asJson
+          "machineCatalogSize"        -> bindingCache.size.asJson
         ))
       }
     },

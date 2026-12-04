@@ -16,12 +16,13 @@ import java.util.concurrent.atomic.AtomicLong
   * schemas/ai-trigger-envelope.schema.json:
   *
   *   - a merge entry without governance is droppedNoGovernance;
-  *   - a machine absent from a catalog that has never loaded is
-  *     droppedCatalogCold; absent from a loaded one, or declaring no agent or
+  *   - a machine whose binding could not be fetched from the RE is
+  *     droppedCatalogCold; one the RE does not hold, or declaring no agent or
   *     trigger, droppedNoDispatch;
   *   - otherwise one envelope and one 18-key dispatch record.
   *
-  * Pure: the catalog, the semantics manifest, the clock and the id source are
+  * Pure: the machine lookup (the on-demand binding cache, option A, #972),
+  * the semantics manifest, the clock and the id source are
   * passed in, so every rule is testable without an ActorSystem or an RE.
   */
 final class TriggerDispatcher(
@@ -29,7 +30,8 @@ final class TriggerDispatcher(
   val mode: String,
   val graphqlEndpoint: String,
   realityEngineUrl: String,
-  catalog: () => (Map[String, Json], Long),
+  /** None: the RE could not be asked; Some(None): it does not hold the machine. */
+  lookup: String => Option[Option[Json]],
   semanticsBase: String => Option[String],
   onSemantics: (Boolean, Option[String]) => Unit = (_, _) => (),
   now: () => Long = () => System.currentTimeMillis(),
@@ -51,25 +53,27 @@ final class TriggerDispatcher(
     if (!enabled) return Vector.empty
     val ops = step.hcursor.downField("mergeBatch").as[Vector[Json]].getOrElse(Vector.empty)
     if (ops.isEmpty) return Vector.empty
-    val (machines, refreshedAt) = catalog()
     ops.flatMap { op =>
-      try dispatchOne(op, machines, refreshedAt)
+      try dispatchOne(op)
       catch { case _: Exception => dispatchErrorsN.incrementAndGet(); None }
     }
   }
 
-  private def dispatchOne(op: Json, machines: Map[String, Json], refreshedAt: Long): Option[Json] = {
+  private def dispatchOne(op: Json): Option[Json] = {
     val c = op.hcursor
     val governance = c.downField("governance").focus.filter(_.isObject)
     if (governance.isEmpty) { droppedNoGovernanceN.incrementAndGet(); return None }
     val machineId = c.get[String]("machineId").getOrElse("")
-    machines.get(machineId) match {
+    lookup(machineId) match {
       case None =>
-        // A catalog that has never loaded knows no machine, so the drop says
-        // nothing about this one (RealityEngine_LSP#63).
-        if (refreshedAt == 0L) droppedCatalogColdN.incrementAndGet() else droppedNoDispatchN.incrementAndGet()
+        // The fill failed, so the drop says nothing about the machine
+        // (RealityEngine_LSP#63).
+        droppedCatalogColdN.incrementAndGet()
         None
-      case Some(machine) =>
+      case Some(None) =>
+        droppedNoDispatchN.incrementAndGet()
+        None
+      case Some(Some(machine)) =>
         val md      = machine.hcursor.downField("metadata").focus.getOrElse(Json.obj())
         val values  = c.downField("values").focus.filter(_.isArray).getOrElse(Json.arr())
         val binding = TriggerDispatcher.binding(md, values)

@@ -29,7 +29,9 @@ class TriggerDispatcherSpec extends AnyWordSpec with Matchers {
   private def dispatcher(catalog: Map[String, Json], refreshedAt: Long, enabled: Boolean = true) =
     new TriggerDispatcher(
       enabled = enabled, mode = "dry-run", graphqlEndpoint = "http://ai/graphql",
-      realityEngineUrl = "http://re", catalog = () => (catalog, refreshedAt),
+      realityEngineUrl = "http://re",
+      // refreshedAt 0: the fill failed; otherwise the RE holds what `catalog` holds.
+      lookup = id => if (refreshedAt == 0L) None else Some(catalog.get(id)),
       semanticsBase = n => if (n == "M One") Some("https://x/machines/m1") else None,
       now = () => 42L, newId = k => s"$k-1")
 
