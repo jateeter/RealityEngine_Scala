@@ -89,6 +89,12 @@ class PerceptionRoutes(
   // The frame starter (SURFACE_SPEC "Frame starter", #972); its role at boot
   // from PE_FRAME_STARTER / PE_FRAME_ORACLE, off unless configured.
   private val frameStarter = new FrameStarter(realityEngineUrl, sttpBackend)
+  sys.env.get("PE_FRAME_SELECT").filter(_.nonEmpty).foreach { sel =>
+    io.circe.parser.parse(sel).toOption.flatMap(frameStarter.parseSelect) match {
+      case Some(v) => frameStarter.setSelect(v)
+      case None    => System.err.println("frame starter: PE_FRAME_SELECT refused: an array of {machine, sequence?} is required")
+    }
+  }
   sys.env.get("PE_FRAME_STARTER").filter(_.nonEmpty).foreach { role =>
     frameStarter.set(Some(Json.fromString(role)), sys.env.get("PE_FRAME_ORACLE").filter(_.nonEmpty).map(Json.fromString))
       .foreach { case (_, why) => System.err.println(s"frame starter: PE_FRAME_STARTER=$role refused: $why") }
@@ -1200,12 +1206,19 @@ class PerceptionRoutes(
         def ok = Json.obj("success" -> true.asJson,
           "matchAlgorithm" -> MatchAlgorithm.asString(engine.matchAlgorithm).asJson,
           "isreCapture" -> isre.capture.asJson, "isreStoreMaxBytes" -> isre.storeMaxBytes.asJson,
-          "frameStarter" -> frameStarter.roleNow.asJson, "frameOracle" -> frameStarter.oracleNow)
+          "frameStarter" -> frameStarter.roleNow.asJson, "frameOracle" -> frameStarter.oracleNow,
+          "frameSelect" -> frameStarter.selectJson)
         // The frame starter (#972): applied first, so a refusal changes nothing.
         val starterField = body.hcursor.downField("frameStarter").focus.filterNot(_.isNull)
         val oracleField  = body.hcursor.downField("frameOracle").focus.filterNot(_.isNull)
+        val selectField  = body.hcursor.downField("frameSelect").focus.filterNot(_.isNull)
+        val selectParsed = selectField.map(frameStarter.parseSelect)
         val starterRefused =
-          if (starterField.isEmpty && oracleField.isEmpty) None else frameStarter.set(starterField, oracleField)
+          if (selectParsed.exists(_.isEmpty)) Some(400 -> "frameSelect requires an array of {machine, sequence?}")
+          else {
+            selectParsed.flatten.foreach(frameStarter.setSelect)
+            if (starterField.isEmpty && oracleField.isEmpty) None else frameStarter.set(starterField, oracleField)
+          }
         def applyIsre(): Unit = {
           capture.flatMap(_.asBoolean).foreach(isre.capture = _)
           maxBytes.flatMap(_.asNumber).foreach { n =>
