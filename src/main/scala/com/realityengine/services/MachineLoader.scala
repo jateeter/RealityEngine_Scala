@@ -231,7 +231,12 @@ object MachineLoader {
       val lifecycleFields: Seq[(String, Json)] = Seq(
         seq.schemaVersion.map("schemaVersion" -> Json.fromString(_)),
         seq.deprecatedAt.map("deprecatedAt"   -> Json.fromString(_)),
-        seq.replacedBy.map("replacedBy"       -> Json.fromString(_))
+        seq.replacedBy.map("replacedBy"       -> Json.fromString(_)),
+        // The mutation-bus edge a sequence is bound to (#972): the engine-added
+        // notification clearer's `mutation/<name>`, or a declared one. C++ and
+        // LSP export it; without it this export read as a 1-path split on every
+        // machine once B1's allocation was in the corpus.
+        seq.bus.map("bus"                     -> Json.fromString(_))
       ).flatten
       Json.fromFields(Seq(
         "id"       -> Json.fromString(seq.id),

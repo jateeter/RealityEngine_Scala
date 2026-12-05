@@ -103,4 +103,24 @@ class MachineExportFidelitySpec extends AnyFlatSpec with Matchers {
       .downField("events").downArray.downField("elements").as[List[io.circe.Json]].toOption.get
     elements.map(_.hcursor.get[String]("comparatorType").toOption) shouldBe List(Some("equals"), Some("gte"), None)
   }
+
+  // A sequence bound to a mutation-bus edge (#972, B1: the engine-added
+  // notification clearer) exports the binding, as C++ and LSP do; an unbound
+  // one has no `bus` key.
+  "an exported sequence" should "carry its mutation-bus binding, and only when it has one" in {
+    val m = new Machine("Bus Probe", "", Map.empty, ArbiterRule.PASSTHROUGH,
+      Some(PerceptualMapping(RegionMapping(0, 1), RegionMapping(20, 1))), "machine-bus")
+    val bound = new CriticalEventSequence("clear", "mutation-notify-clear")
+    bound.bus = Some("mutation/Bus Probe")
+    bound.addVector(new RealityEvent(Vector(VectorElement(1.0, Some(ComparatorType.GTE), Some(0.5))), true, "a"))
+    val plain = new CriticalEventSequence("watch", "watch")
+    plain.addVector(new RealityEvent(Vector(VectorElement(1.0, Some(ComparatorType.GTE), Some(0.5))), true, "w0"))
+    m.addSequence(plain)
+    m.addSequence(bound)
+    val seqs = parse(MachineLoader.saveToJson(m)).toOption.get.hcursor.downField("machine").downField("sequences")
+      .as[List[io.circe.Json]].toOption.get
+    val byId = seqs.map(j => j.hcursor.get[String]("id").toOption.get -> j).toMap
+    byId("mutation-notify-clear").hcursor.get[String]("bus").toOption shouldBe Some("mutation/Bus Probe")
+    byId("watch").hcursor.downField("bus").focus shouldBe None
+  }
 }
