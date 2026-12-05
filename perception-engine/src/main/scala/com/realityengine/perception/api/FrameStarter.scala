@@ -134,7 +134,9 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
     * queued; open frames are followed to their close after a switch-off. */
   def enqueue(step: Json): Unit = {
     val facts = lock.synchronized {
-      if (role == "off" && klineFrames.isEmpty && delegated.isEmpty) None
+      // Queued steps may still open frames, so a step is skipped only when
+      // nothing is open and nothing is queued.
+      if (role == "off" && klineFrames.isEmpty && delegated.isEmpty && queue.isEmpty && !busy) None
       else {
         val c = step.hcursor
         val chosen =
