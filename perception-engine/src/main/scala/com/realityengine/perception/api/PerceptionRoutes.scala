@@ -86,6 +86,20 @@ class PerceptionRoutes(
     HttpURLConnectionBackend(customizeConnection = com.realityengine.tls.LaneTls.customizeConnection),
     com.realityengine.tls.LaneTls.isInternalHost)
 
+  // The frame starter (SURFACE_SPEC "Frame starter", #972); its role at boot
+  // from PE_FRAME_STARTER / PE_FRAME_ORACLE, off unless configured.
+  private val frameStarter = new FrameStarter(realityEngineUrl, sttpBackend)
+  sys.env.get("PE_FRAME_SELECT").filter(_.nonEmpty).foreach { sel =>
+    io.circe.parser.parse(sel).toOption.flatMap(frameStarter.parseSelect) match {
+      case Some(v) => frameStarter.setSelect(v)
+      case None    => System.err.println("frame starter: PE_FRAME_SELECT refused: an array of {machine, sequence?} is required")
+    }
+  }
+  sys.env.get("PE_FRAME_STARTER").filter(_.nonEmpty).foreach { role =>
+    frameStarter.set(Some(Json.fromString(role)), sys.env.get("PE_FRAME_ORACLE").filter(_.nonEmpty).map(Json.fromString))
+      .foreach { case (_, why) => System.err.println(s"frame starter: PE_FRAME_STARTER=$role refused: $why") }
+  }
+
   // RC-5: thread-safe timer and state refs
   // Machine facts the PE resolves the merge mapping against — provenance and
   // the governance contract.  Populated from the same machine list that seeds
@@ -967,6 +981,8 @@ class PerceptionRoutes(
         // Step k has committed: the mutation Sources inject here, before
         // ISRE(k+1) is presented (#972).
         injectMutations()
+        // The step's K-line facts go to the frame starter, off the push path (#972).
+        frameStarter.enqueue(parsed)
         engine.setOsreFoldCells(OsreFold.cellsWithMachine(parsed, machineCorpus.get().foldOperator))
 
         // Consume the Reality Engine's mergeBatch; do not rebuild it.
@@ -1189,7 +1205,20 @@ class PerceptionRoutes(
         def whole(j: Json) = j.asNumber.map(_.toDouble).exists(d => d >= 0 && d <= 9007199254740991.0 && d == math.floor(d))
         def ok = Json.obj("success" -> true.asJson,
           "matchAlgorithm" -> MatchAlgorithm.asString(engine.matchAlgorithm).asJson,
-          "isreCapture" -> isre.capture.asJson, "isreStoreMaxBytes" -> isre.storeMaxBytes.asJson)
+          "isreCapture" -> isre.capture.asJson, "isreStoreMaxBytes" -> isre.storeMaxBytes.asJson,
+          "frameStarter" -> frameStarter.roleNow.asJson, "frameOracle" -> frameStarter.oracleNow,
+          "frameSelect" -> frameStarter.selectJson)
+        // The frame starter (#972): applied first, so a refusal changes nothing.
+        val starterField = body.hcursor.downField("frameStarter").focus.filterNot(_.isNull)
+        val oracleField  = body.hcursor.downField("frameOracle").focus.filterNot(_.isNull)
+        val selectField  = body.hcursor.downField("frameSelect").focus.filterNot(_.isNull)
+        val selectParsed = selectField.map(frameStarter.parseSelect)
+        val starterRefused =
+          if (selectParsed.exists(_.isEmpty)) Some(400 -> "frameSelect requires an array of {machine, sequence?}")
+          else {
+            selectParsed.flatten.foreach(frameStarter.setSelect)
+            if (starterField.isEmpty && oracleField.isEmpty) None else frameStarter.set(starterField, oracleField)
+          }
         def applyIsre(): Unit = {
           capture.flatMap(_.asBoolean).foreach(isre.capture = _)
           maxBytes.flatMap(_.asNumber).foreach { n =>
@@ -1198,7 +1227,9 @@ class PerceptionRoutes(
           }
         }
         val algo = body.hcursor.get[String]("matchAlgorithm")
-        if (capture.exists(!_.isBoolean))
+        if (starterRefused.nonEmpty)
+          complete(StatusCode.int2StatusCode(starterRefused.get._1) -> Json.obj("error" -> starterRefused.get._2.asJson))
+        else if (capture.exists(!_.isBoolean))
           complete(StatusCodes.BadRequest -> Json.obj("error" -> "isreCapture requires a boolean".asJson))
         else if (maxBytes.exists(j => !whole(j)))
           complete(StatusCodes.BadRequest ->
@@ -1218,6 +1249,17 @@ class PerceptionRoutes(
             applyIsre()
             complete(ok)
         }
+      }}
+    },
+
+    // ── The frame starter (SURFACE_SPEC "Frame starter", #972) ──────────────
+    path("api" / "frames" / "started") {
+      get { complete(frameStarter.startedJson) }
+    },
+    path("api" / "frames" / "requests") {
+      post { entity(as[Json]) { body =>
+        val (status, answer) = frameStarter.request(body)
+        complete(StatusCode.int2StatusCode(status) -> answer)
       }}
     },
 
