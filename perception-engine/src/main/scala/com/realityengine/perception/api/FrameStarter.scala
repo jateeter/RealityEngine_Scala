@@ -37,6 +37,10 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
   // selected; it keeps its frame to its close.
   private var select = Vector.empty[(String, Option[String])]
   private val delegated = mutable.Set.empty[String]           // a delegate's selected K-lines, open
+  // frame id -> the key that opened it: a frame is followed to its close with
+  // it, whatever the role or the selection does after (owner, 2026-12-04).
+  private val frameKeys = mutable.Map.empty[String, String]
+  @volatile private var busy = false
   private var last = Vector.empty[Json]
   private var started, resumed, closed, concurrences, divergences, undelivered, errors = 0L
 
@@ -124,22 +128,47 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
   def oracleNow: Json = lock.synchronized(if (oracle.isEmpty) Json.Null else Json.fromString(oracle))
 
   /** The step's K-line facts, queued for the starter (#972). */
-  def enqueue(step: Json): Unit = if (roleNow != "off") {
-    val c = step.hcursor
-    queue.put(Json.obj("stepNumber" -> c.downField("stepNumber").focus.getOrElse(Json.Null),
-      "corpus" -> c.downField("corpus").focus.getOrElse(Json.Null),
-      "klines" -> c.downField("klines").focus.getOrElse(Json.Null),
-      "mergeBatch" -> c.downField("mergeBatch").focus.getOrElse(Json.Null)))
+  /** Queues the step's K-line facts with the role, the oracle and which opened
+    * K-lines are selected taken now: a K-line's frame is decided at its open,
+    * however late the queue reaches it. Off with nothing open, nothing is
+    * queued; open frames are followed to their close after a switch-off. */
+  def enqueue(step: Json): Unit = {
+    val facts = lock.synchronized {
+      if (role == "off" && klineFrames.isEmpty && delegated.isEmpty) None
+      else {
+        val c = step.hcursor
+        val chosen =
+          if (role == "off") Vector.empty[Json]
+          else c.downField("klines").downField("opened").focus.flatMap(_.asArray).getOrElse(Vector.empty).flatMap { o =>
+            val m = str(o.hcursor.downField("focal").focus.getOrElse(Json.Null), "machine").getOrElse("")
+            val q = str(o.hcursor.downField("focal").focus.getOrElse(Json.Null), "sequence").getOrElse("")
+            if (select.exists { case (sm, sq) => sm == m && sq.forall(_ == q) }) o.hcursor.downField("id").focus else None
+          }
+        Some(Json.obj("stepNumber" -> c.downField("stepNumber").focus.getOrElse(Json.Null),
+          "corpus" -> c.downField("corpus").focus.getOrElse(Json.Null),
+          "klines" -> c.downField("klines").focus.getOrElse(Json.Null),
+          "mergeBatch" -> c.downField("mergeBatch").focus.getOrElse(Json.Null),
+          "role" -> role.asJson, "oracle" -> oracle.asJson, "selected" -> Json.arr(chosen: _*)))
+      }
+    }
+    facts.foreach(queue.put)
   }
 
   private def loop(): Unit = while (true) {
     val step = queue.take()
+    busy = true
     try runStep(step)
     catch {
       case e: Exception =>
         lock.synchronized(errors += 1)
         System.err.println(s"frame starter: ${e.getMessage}")
-    }
+    } finally busy = false
+  }
+
+  /** A lifecycle refusal of a firing, resume or close: counted and logged. */
+  private def refused(what: String, fid: String, answer: Json): Unit = {
+    System.err.println(s"frame starter: $what $fid refused: ${answer.noSpaces.take(300)}")
+    lock.synchronized(errors += 1)
   }
 
   private def frameKey(fingerprint: String, machine: String, sequence: String, step: Long, reason: String): String = {
@@ -168,9 +197,11 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
   private def str(j: Json, field: String): Option[String] = j.hcursor.get[String](field).toOption
 
   private def runStep(step: Json): Unit = {
-    val (r, oracleId) = lock.synchronized((role, oracle))
+    val r = str(step, "role").getOrElse("off")
+    val oracleId = str(step, "oracle").getOrElse("")
+    val chosen = arr(step, "selected").flatMap(_.asString).toSet
     val klines = step.hcursor.downField("klines").focus.filter(_.isObject)
-    if (r == "off" || klines.isEmpty) return
+    if (klines.isEmpty) return
     val k = klines.get
     val instance = instanceUuid
     val fingerprint = step.hcursor.downField("corpus").get[String]("fingerprint").getOrElse("")
@@ -180,7 +211,8 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
       case _        => ""
     }
     val n = num(step, "stepNumber")
-    for (o <- arr(k, "opened")) {
+    // New frames: only K-lines selected at their open, and only while on.
+    if (r != "off") for (o <- arr(k, "opened") if chosen.contains(str(o, "id").getOrElse(""))) {
       val focal = o.hcursor.downField("focal").focus.getOrElse(Json.Null)
       val open = o.hcursor.downField("open").focus.getOrElse(Json.Null)
       val machine = str(focal, "machine").getOrElse("")
@@ -188,54 +220,59 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
       val fk = frameKey(fingerprint, machine, sequence, num(open, "step"), str(open, "reason").getOrElse("departure"))
       val id = str(o, "id").getOrElse("")
       def field(f: String) = o.hcursor.downField(f).focus.getOrElse(Json.Null)
-      // Not framed unless selected (frameSelect).
-      if (selected(machine, sequence)) {
+      if (r == "delegate") {
+        lock.synchronized(delegated += id)
+        delegate("opened", fk, id, n, oracleId, machine, sequence)
+      } else {
         val kline = Json.obj("id" -> id.asJson, "instance" -> instance.asJson,
           "focal" -> Json.obj("machine" -> machine.asJson, "machineId" -> machineId(machine).asJson, "sequence" -> sequence.asJson),
           "open" -> open, "chain" -> field("chain"), "continues" -> field("continues"), "fedBy" -> field("fedBy"))
-        if (r == "delegate") {
-          lock.synchronized(delegated += id)
-          delegate("opened", fk, id, n, oracleId, machine, sequence)
-        } else {
-          val f = lifecycle("/klines/frames", Json.obj("key" -> fk.asJson, "kline" -> kline,
-            "corpus" -> step.hcursor.downField("corpus").focus.getOrElse(Json.Null)), key)
-          lock.synchronized {
-            str(f, "frameId") match {
-              case Some(fid) =>
-                klineFrames(id) = fid
-                if (r == "oracle") keyFrames(fk) = fid
-                started += 1
-                last = (last :+ Json.obj("kline" -> id.asJson, "key" -> fk.asJson, "frameId" -> fid.asJson, "step" -> n.asJson)).takeRight(64)
-              case None => errors += 1
-            }
+        val f = lifecycle("/klines/frames", Json.obj("key" -> fk.asJson, "kline" -> kline,
+          "corpus" -> step.hcursor.downField("corpus").focus.getOrElse(Json.Null)), key)
+        lock.synchronized {
+          str(f, "frameId") match {
+            case Some(fid) =>
+              klineFrames(id) = fid
+              frameKeys(fid) = key
+              if (r == "oracle") keyFrames(fk) = fid
+              started += 1
+              last = (last :+ Json.obj("kline" -> id.asJson, "key" -> fk.asJson, "frameId" -> fid.asJson, "step" -> n.asJson)).takeRight(64)
+            case None => errors += 1
           }
         }
       }
     }
     if (r == "oracle") settlePending()
-    // A governed firing: each K-line that asserted it.
+    // A governed firing of a K-line this PE follows: recorded, and k0 resumed at
+    // the frame's first, with the key that opened it.
     for (op <- step.hcursor.downField("mergeBatch").focus.flatMap(_.asArray).getOrElse(Vector.empty)
          if op.hcursor.downField("governance").focus.exists(_.isObject);
          kid <- arr(op, "klines").flatMap(_.asString)) {
-      if (r == "delegate") { if (lock.synchronized(delegated.contains(kid))) delegate("firing", "", kid, n, oracleId) }
-      else lock.synchronized(klineFrames.get(kid)).foreach { fid =>
-        val fired = lifecycle(s"/klines/frames/$fid/firings", Json.obj("step" -> n.asJson, "op" -> op), key)
+      if (lock.synchronized(delegated.contains(kid))) { if (r == "delegate") delegate("firing", "", kid, n, oracleId) }
+      else lock.synchronized(klineFrames.get(kid).map(fid => fid -> frameKeys.getOrElse(fid, ""))).foreach { case (fid, fkey) =>
+        val fired = lifecycle(s"/klines/frames/$fid/firings", Json.obj("step" -> n.asJson, "op" -> op), fkey)
+        if (str(fired, "revision").isEmpty) refused("firing", fid, fired)
         // k0 is resumed once, at the frame's first firing; later firings are recorded only.
-        if (str(fired, "revision").nonEmpty && fired.hcursor.downField("frame").get[Long]("firings").contains(1L)) {
-          val res = lifecycle(s"/frames/$fid/continuations/k0/resume", Json.obj("generation" -> 1.asJson), key)
-          if (str(res, "outcome").nonEmpty) lock.synchronized(resumed += 1)
+        else if (fired.hcursor.downField("frame").get[Long]("firings").contains(1L)) {
+          val res = lifecycle(s"/frames/$fid/continuations/k0/resume", Json.obj("generation" -> 1.asJson), fkey)
+          if (str(res, "outcome").nonEmpty) lock.synchronized(resumed += 1) else refused("resume", fid, res)
         }
       }
     }
-    if (r == "delegate") arr(k, "closed").flatMap(str(_, "id")).foreach(id => lock.synchronized(delegated -= id))
-    if (r != "delegate") for (c <- arr(k, "closed")) {
+    // A close of a K-line this PE follows, whatever the role is now.
+    for (c <- arr(k, "closed")) {
       val id = str(c, "id").getOrElse("")
-      lock.synchronized(klineFrames.remove(id)).foreach { fid =>
+      val followed = lock.synchronized {
+        if (delegated.remove(id)) None
+        else klineFrames.remove(id).map(fid => fid -> frameKeys.remove(fid).getOrElse(""))
+      }
+      followed.foreach { case (fid, fkey) =>
         def field(f: String) = c.hcursor.downField(f).focus.getOrElse(Json.Null)
         val body = Json.obj("outcome" -> field("outcome"), "reason" -> field("reason"),
           "step" -> c.hcursor.downField("close").downField("step").focus.getOrElse(Json.Null),
           "difference" -> field("difference"), "subsumedBy" -> field("subsumedBy"))
-        if (str(lifecycle(s"/klines/frames/$fid/close", body, key), "outcome").nonEmpty) lock.synchronized(closed += 1)
+        val answer = lifecycle(s"/klines/frames/$fid/close", body, fkey)
+        if (str(answer, "outcome").nonEmpty) lock.synchronized(closed += 1) else refused("close", fid, answer)
       }
     }
   }
@@ -305,6 +342,7 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
       "select" -> Json.arr(select.map { case (m, q) => q.fold(Json.obj("machine" -> m.asJson))(s => Json.obj("machine" -> m.asJson, "sequence" -> s.asJson)) }: _*),
       "started" -> started.asJson, "resumed" -> resumed.asJson, "closed" -> closed.asJson,
       "concurrences" -> concurrences.asJson, "divergences" -> divergences.asJson, "undelivered" -> undelivered.asJson,
-      "pending" -> pending.size.asJson, "errors" -> errors.asJson, "last" -> last.asJson)
+      "pending" -> pending.size.asJson, "errors" -> errors.asJson,
+      "queued" -> (queue.size + (if (busy) 1 else 0)).asJson, "open" -> klineFrames.size.asJson, "last" -> last.asJson)
   }
 }
