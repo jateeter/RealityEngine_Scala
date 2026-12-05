@@ -489,6 +489,33 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
   private var lastStep = -1L
   private var lastCommit = 0L
 
+  /** The last captured step's K-line delta and what asserted at it, for the
+    * step response (SURFACE_SPEC "The step's K-line delta", "What each entry
+    * reports about its fold"; RealityEngine_CI#972). */
+  final case class StepDelta(step: Long, opened: Vector[Json], closed: Vector[Json], sustainEnded: Vector[String],
+                             asserted: Map[(String, String), String])
+  // The last few, so a reply stamped after another step committed still finds
+  // its own (the route stamps outside stepLock).
+  @volatile private var deltas: Vector[StepDelta] = Vector.empty
+  def deltaFor(step: Long): Option[StepDelta] = deltas.find(_.step == step)
+  private def openedJson(k: Open, step: Long): Json =
+    Json.obj(
+      "id"        -> Json.fromString(k.id),
+      "focal"     -> Json.obj("machine" -> Json.fromString(k.machine),
+                              "sequence" -> (if (k.kind == "flow") Json.Null else Json.fromString(k.sequence))),
+      "open"      -> Json.obj("step" -> Json.fromLong(step), "reason" -> Json.fromString(k.reason)),
+      "chain"     -> Json.fromString(k.chain),
+      "continues" -> (if (k.continues.isEmpty) Json.Null else Json.fromString(k.continues)),
+      "fedBy"     -> Json.arr(k.fedBy.map(Json.fromString): _*))
+  private def closedJson(k: Open, outcome: String, step: Long, difference: Json, subsumedBy: String): Json =
+    Json.obj(
+      "id"         -> Json.fromString(k.id),
+      "outcome"    -> Json.fromString(outcome),
+      "reason"     -> Json.Null,
+      "close"      -> Json.obj("step" -> Json.fromLong(step)),
+      "difference" -> difference,
+      "subsumedBy" -> (if (subsumedBy.isEmpty) Json.Null else Json.fromString(subsumedBy)))
+
   final class Open(val machine: String, val sequence: String, val activator: String, var open: Json,
                    var held: List[String], val input: RegionMapping, val output: RegionMapping) {
     var id = ""
@@ -930,6 +957,9 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       else bytesLess(a.activator, b.activator)
     }
     val out = mutable.ArrayBuffer.empty[Json]
+    val dOpened = mutable.ArrayBuffer.empty[Json]
+    val dClosed = mutable.ArrayBuffer.empty[Json]
+    val dSustainEnded = mutable.ArrayBuffer.empty[String]
     ordered.zipWithIndex.foreach {
       case (t: KTouch, ti) if t.isFlow =>
         // A flow K-line: no chain, and its machine's episodes that opened on
@@ -945,6 +975,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
           case e: KTouch if !e.isFlow && e.isNew && e.machine == t.machine && e.openStep == step => k.episodes :+= e.k.id
           case _ => ()
         }
+        if (t.isNew) dOpened += openedJson(k, step)
         k.focalPairs :+= Json.obj("stepNumber" -> Json.fromLong(step),
           "isre" -> entryJson(rec.isre, Seq(k.input)), "osre" -> entryJson(rec.osre, Seq(k.output)),
           "contributions" -> Json.arr(rec.ops.filter(_.machine == k.machine).map(opJson): _*))
@@ -952,12 +983,14 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
           val close = stamp(instance, tick(), step, commit)
           closed(k.id) = (k.machine, k.sequence, k.openStep, step)
           out += record(k, t.outcome, Json.Null, close, Json.Null, "", step, ring = true)
+          dClosed += closedJson(k, t.outcome, step, Json.Null, "")
           t.carry.foreach(_.continues = k.id)
         }
       case (s: STouch, _) =>
         out += Json.obj("format" -> Json.fromString("re-kline-event/1"), "kline" -> Json.fromString(s.id),
           "event" -> Json.fromString("sustain-end"), "through" -> Json.fromLong(s.through),
           "at" -> stamp(instance, tick(), step, commit))
+        dSustainEnded += s.id
       case (t: KTouch, _) =>
         val k = t.k
         if (t.isNew) {
@@ -979,6 +1012,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
           }
           memberOf(k.id) = k.chain
         } else if (k.chain.isEmpty) k.chain = memberOf.getOrElse(k.id, k.id)
+        if (t.isNew) dOpened += openedJson(k, step)
         (0 until t.milestones).foreach(_ => tick())
         k.focalPairs :+= Json.obj("stepNumber" -> Json.fromLong(step),
           "isre" -> entryJson(rec.isre, Seq(k.input)), "osre" -> entryJson(rec.osre, Seq(k.output)),
@@ -993,6 +1027,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
           val subsumedBy = if (t.subsumedBy.startsWith("#new:")) opened.find(_.claim == t.subsumedBy).map(_.id).getOrElse(t.subsumedBy)
                            else t.subsumedBy
           out += record(k, t.outcome, Json.Null, close, t.difference, subsumedBy, t.through, ring = true)
+          dClosed += closedJson(k, t.outcome, step, t.difference, subsumedBy)
           t.carry.foreach { c => c.continues = k.id; if (c.reason == "continuation") c.chain = k.chain }
         }
     }
@@ -1002,6 +1037,8 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       case _ => ()
     }
     sustain.foreach(s => if (s.through == step && s.id.nonEmpty) rec.asserted((s.machine, s.sequence)) = s.id)
+    deltas = (deltas.filterNot(_.step == step) :+
+      StepDelta(step, dOpened.toVector, dClosed.toVector, dSustainEnded.toVector, rec.asserted.toMap)).takeRight(16)
 
     open = open.filter(stillOpen) ++ ordered.collect { case t: KTouch if t.isNew && t.outcome.isEmpty => t.k }
     carries = nextCarries.toVector
@@ -1161,6 +1198,26 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     current -= machineName
     persist(out)
   }
+
+  /** A re-deployment swapped in at the boundary after the last committed step
+    * (SURFACE_SPEC "Re-deployment", #972): the open K-lines of the changed
+    * sequences (changed or removed) close interrupted "machine-redeployed" and
+    * their sustains end. A removed sequence's active events leave the active
+    * list; a changed one's stay, so an `entry` opens on them at the next step. */
+  def onMachineRedeployed(machineName: String, changed: Set[String], removed: Set[String]): Unit =
+    if (capture && changed.nonEmpty) {
+      beginIfPending()
+      def hit(m: String, s: String) = m == machineName && changed.contains(s)
+      val (gone, keep) = open.partition(k => hit(k.machine, k.sequence))
+      val (sGone, sKeep) = sustain.partition(s => hit(s.machine, s.sequence))
+      open = gone; sustain = sGone
+      val out = closeAll("machine-redeployed")
+      open = keep; sustain = sKeep
+      carries = carries.filterNot(c => hit(c.machine, c.sequence))
+      dropDeadChains()
+      current.get(machineName).foreach(l => current(machineName) = l.filterNot(a => removed.contains(a.sequence)))
+      persist(out)
+    }
 
   private def checkpointJson: Json = Json.obj(
     "format" -> Json.fromString("re-kline-open/2"), "step" -> Json.fromLong(lastStep), "commit" -> Json.fromLong(lastCommit),

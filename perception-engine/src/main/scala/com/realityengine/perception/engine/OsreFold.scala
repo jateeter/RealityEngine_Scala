@@ -41,8 +41,12 @@ object OsreFold {
       val offset    = c.downField("region").get[Int]("offset").getOrElse(-1)
       val length    = c.downField("region").get[Int]("length").getOrElse(0)
       if (machineId.nonEmpty && offset >= 0) {
-        val (name, transformation) = operator(machineId)
-          .getOrElse((c.get[String]("machineName").getOrElse(machineId), "or"))
+        // The entry carries the transformation its fold applied (SURFACE_SPEC
+        // 1.3.0, #972); an RE that predates it is read through `operator`.
+        val (name, transformation) = c.get[String]("outputMergeTransformation").toOption match {
+          case Some(t) => (c.get[String]("machineName").getOrElse(machineId), t)
+          case None    => operator(machineId).getOrElse((c.get[String]("machineName").getOrElse(machineId), "or"))
+        }
         for (cell <- offset until offset + length) {
           if (byCell.get(cell).forall { case (prior, _) => name < prior }) byCell(cell) = (name, transformation)
         }

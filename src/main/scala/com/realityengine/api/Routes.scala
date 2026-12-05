@@ -644,7 +644,58 @@ class Routes(
         complete(Json.obj("cloneId" -> Json.fromString(cloneId), "block" -> c.blockJson, "generation" -> Json.fromLong(next)))
     }
 
+  /** A route's :id is a machine id or its corpus name (SURFACE_SPEC "Re-deployment"). */
+  private def resolveMachineId(key: String): Option[String] =
+    engine.getMachine(key).map(_.id).orElse(engine.getAllMachines.find(_.name == key).map(_.id))
+
+  /** The machine's line hash in sha256/resident-declared-v1. */
+  private def declaredDigest(m: Machine): String =
+    Kline.sha256Hex(Kline.jcs(if (m.declared.isObject) m.declared else Json.obj("name" -> Json.fromString(m.name))))
+
+  // ── Each machine's notification edge and clearer, added at load (SURFACE_SPEC
+  // "Re-deployment"; owner, 2026-12-04; RealityEngine_CI#972) ─────────────
+  // The cell is the machine's in <machinesDir>/../domains/mutation-bus-
+  // allocation.json; one it does not name takes the band's lowest free cell.
+  private lazy val notificationAllocation: Option[(Int, Int, scala.collection.mutable.Map[String, Int])] = {
+    val file = new File(new File(machinesDir).getAbsoluteFile.getParentFile, "domains/mutation-bus-allocation.json")
+    if (!file.exists()) None
+    else Try {
+      val j = io.circe.parser.parse(new String(java.nio.file.Files.readAllBytes(file.toPath), "UTF-8")).toOption.get
+      val c = j.hcursor
+      val cells = scala.collection.mutable.Map.empty[String, Int]
+      c.downField("cells").as[Map[String, Int]].getOrElse(Map.empty).foreach { case (n, cell) => cells(n) = cell }
+      println(s"Reality Engine notification cells — ${cells.size} allocated")
+      (c.downField("band").get[Int]("offset").getOrElse(-1), c.downField("band").get[Int]("length").getOrElse(0), cells)
+    }.toOption.filter(_._1 >= 0)
+  }
+
+  private def addNotification(m: Machine): Unit = notificationAllocation.foreach { case (offset, length, cells) =>
+    if (m.cloneOf.isEmpty && m.notificationBus.isEmpty) cells.synchronized {
+      val cell = cells.get(m.name).orElse {
+        val used = cells.values.toSet
+        (offset until offset + length).find(c => !used.contains(c)).map { c => cells(m.name) = c; c }
+      }
+      cell.foreach { a =>
+        val bus = s"mutation/${m.name}"
+        val region = Json.obj("offset" -> Json.fromInt(a), "length" -> Json.fromInt(1))
+        val edge = Json.obj("id" -> Json.fromString(bus), "type" -> Json.fromString("mutation-bus"),
+          "role" -> Json.fromString("notification"), "busInputRegion" -> region, "busOutputRegion" -> region,
+          "synthesized" -> Json.True)
+        val ics = m.metadata.get("interconnections").flatMap(_.asArray).getOrElse(Vector.empty)
+        m.metadata = m.metadata + ("interconnections" -> Json.fromValues(ics :+ edge))
+        m.buses = m.buses + (bus -> (RegionMapping(a, 1), RegionMapping(a, 1)))
+        m.notificationBus = Some(bus)
+        m.addSequence(MachineLoader.loadSequenceFromJson(io.circe.parser.parse(
+          s"""{"id":"mutation-notify-clear","name":"R = a -> !a","bus":${Json.fromString(bus).noSpaces},
+             |"metadata":{"synthesized":true},"events":[{"id":"mutation-notify-a","isInitial":true,
+             |"elements":[{"value":1,"threshold":0.5}],"outputEvents":[{"id":"mutation-notify-not-a","vector":[0]}]}]}""".stripMargin).toOption.get,
+          m.matchAlgorithm))
+      }
+    }
+  }
+
   private def addMachineToSystem(machine: Machine): Unit = {
+    addNotification(machine)
     engine.addMachine(machine)
     if (machine.perceptualMapping.isDefined) {
       spaceRuntime.addMachine(machine)
@@ -692,11 +743,42 @@ class Routes(
   /** A committed step's reply with its clock, so a PE can key what it records
     * by the RE's (instance, commit) (SURFACE_SPEC "Identity, clock and parity"). */
   private def withStepClock(stepJson: Json, stepNumber: Long): Json =
-    spaceRuntime.clockForStep(stepNumber) match {
+    withStepFacts(spaceRuntime.clockForStep(stepNumber) match {
       case Some((lamport, commit)) =>
         stepJson.mapObject(_.add("clock", clockJson(spaceRuntime.instanceUuid, lamport, commit, stepNumber)))
       case None => stepJson
+    }, stepNumber)
+
+  /** What the step reports beside its clock (SURFACE_SPEC 1.3.0, #972): the
+    * corpus it ran under, its K-line delta, what was re-deployed before it, and
+    * on each merge entry the K-lines that asserted it. */
+  private def withStepFacts(stepJson: Json, stepNumber: Long): Json = {
+    val (fingerprint, capture, delta) = spaceRuntime.stepFacts(stepNumber)
+    val asserted = delta.map(_.asserted).getOrElse(Map.empty[(String, String), String])
+    val klinesJson =
+      if (!capture) Json.Null
+      else Json.obj(
+        "opened"       -> Json.arr(delta.map(_.opened).getOrElse(Vector.empty): _*),
+        "closed"       -> Json.arr(delta.map(_.closed).getOrElse(Vector.empty): _*),
+        "sustainEnded" -> Json.arr(delta.map(_.sustainEnded).getOrElse(Vector.empty).map(Json.fromString): _*))
+    stepJson.mapObject { o =>
+      val batch = o("mergeBatch").flatMap(_.asArray).map { ops =>
+        Json.fromValues(ops.map { op =>
+          val c = op.hcursor
+          val machine = c.get[String]("machineName").getOrElse("")
+          val ids = c.get[List[String]]("sequenceIds").getOrElse(Nil).flatMap(s => asserted.get((machine, s)))
+            .distinct.sortWith(Kline.bytesLess)
+          op.mapObject(_.add("klines", Json.arr(ids.map(Json.fromString): _*)))
+        })
+      }
+      val withBatch = batch.fold(o)(b => o.add("mergeBatch", b))
+      withBatch
+        .add("corpus", Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"),
+                                "fingerprint" -> Json.fromString(fingerprint)))
+        .add("klines", klinesJson)
+        .add("redeployed", Json.arr(spaceRuntime.redeployedFor(stepNumber): _*))
     }
+  }
 
   /** Records as GET /api/arbitration lists them. `canonical` is the retention
     * mode (RealityEngine_CI#296): records by cell, contributions by
@@ -2147,6 +2229,60 @@ class Routes(
                 }
               )
             },
+            // Re-deployment (SURFACE_SPEC "Re-deployment", RealityEngine_CI#972).
+            path(Segment / "prepare") { key => post { entity(as[Json]) { body =>
+              resolveMachineId(key) match {
+                case None => complete(StatusCodes.NotFound -> Json.obj("error" -> Json.fromString("Machine not found")))
+                case Some(id) if cloneSpace.isClone(id) => cloneRefused
+                case Some(id) =>
+                  val live = engine.getMachine(id).get
+                  body.hcursor.downField("form").focus.filter(_.isObject) match {
+                    case None => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("body needs a form")))
+                    case Some(form) =>
+                      Try(MachineLoader.loadFromJson(form.noSpaces, Some(id))) match {
+                        case Failure(e: com.realityengine.services.NotDisjoint) => complete(StatusCodes.UnprocessableEntity -> notDisjointJson(e))
+                        case Failure(e) => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString(e.getMessage)))
+                        case Success(next) if next.name != live.name =>
+                          complete(StatusCodes.UnprocessableEntity -> Json.obj("error" -> Json.fromString("a re-deployment keeps the machine's name")))
+                        case Success(next) if next.perceptualMapping.isEmpty =>
+                          complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("a re-deployed machine needs a perceptualMapping")))
+                        case Success(next) =>
+                          val digest = declaredDigest(next)
+                          // The same notification cell as the live machine: the name is unchanged.
+                          addNotification(next)
+                          spaceRuntime.hold(id, digest, next)
+                          complete(Json.obj("success" -> Json.True, "machine" -> Json.fromString(live.name),
+                            "from" -> Json.fromString(declaredDigest(live)), "digest" -> Json.fromString(digest)))
+                      }
+                  }
+              }
+            } } },
+            path(Segment / "prepared") { key => get {
+              resolveMachineId(key).flatMap(engine.getMachine) match {
+                case None => complete(StatusCodes.NotFound -> Json.obj("error" -> Json.fromString("Machine not found")))
+                case Some(live) =>
+                  complete(Json.obj("machine" -> Json.fromString(live.name), "id" -> Json.fromString(live.id),
+                    "notificationCell" -> live.notificationBus.flatMap(live.buses.get).map(r => Json.fromInt(r._1.offset)).getOrElse(Json.Null),
+                    "live" -> Json.fromString(declaredDigest(live)),
+                    "prepared" -> Json.arr(spaceRuntime.preparedDigests(live.id).map(Json.fromString): _*)))
+              }
+            } },
+            path(Segment / "swap") { key => post { entity(as[Json]) { body =>
+              val digest = body.hcursor.get[String]("digest").getOrElse("")
+              resolveMachineId(key) match {
+                case None => complete(StatusCodes.NotFound -> Json.obj("error" -> Json.fromString("Machine not found")))
+                case Some(_) if digest.isEmpty => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("body needs a digest")))
+                case Some(id) =>
+                  spaceRuntime.swap(id, digest, declaredDigest) match {
+                    case Left((code, msg)) => complete(StatusCodes.custom(code, msg) -> Json.obj("error" -> Json.fromString(msg)))
+                    case Right((name, from, to)) =>
+                      // The machine registry's copy follows the running one.
+                      spaceRuntime.runningMachine(id).foreach { n => engine.removeMachine(id); engine.addMachine(n) }
+                      complete(Json.obj("success" -> Json.True, "machine" -> Json.fromString(name),
+                        "from" -> Json.fromString(from), "to" -> Json.fromString(to)))
+                  }
+              }
+            } } },
             path(Segment / "process") { id => post { entity(as[Json]) { body =>
               val vec = body.hcursor.downField("inputEvent").as[Vector[Double]].getOrElse(Vector.empty)
               onComplete(engine.processMachineInput(id, vec)) {
