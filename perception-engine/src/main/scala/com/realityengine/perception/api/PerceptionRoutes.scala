@@ -307,13 +307,11 @@ class PerceptionRoutes(
   // ── Binding cache (trigger dispatch) ──────────────────────────────────────
   // Option A (RealityEngine_CI#972): no copy of the RE's machine catalog. One
   // entry per machine that a governed merge entry has needed, filled by
-  // GET /api/machines/:id on the RE the first time, never the corpus. The whole
-  // cache drops when the step's corpus fingerprint moves, until the
-  // per-machine re-deployment notice (B2). machineCatalog* report it
-  // (SURFACE_SPEC "Trigger status").
+  // GET /api/machines/:id on the RE the first time, never the corpus. Kept
+  // until invalidated per machine (mutation swap or step.redeployed notice).
+  // machineCatalog* report it (SURFACE_SPEC "Trigger status").
   private val bindingCache            = scala.collection.concurrent.TrieMap.empty[String, Json]
   private val bindingCacheFilledAt    = new java.util.concurrent.atomic.AtomicLong(0L)
-  private val bindingCacheFingerprint = new AtomicReference[String]("")
   /** None: the RE could not be asked. Some(None): it does not hold the machine. */
   private def lookupMachine(machineId: String): Option[Option[Json]] =
     bindingCache.get(machineId) match {
@@ -413,10 +411,19 @@ class PerceptionRoutes(
     }
   }
 
-  private def observeCorpus(step: Json): Unit =
-    step.hcursor.downField("corpus").get[String]("fingerprint").toOption.filter(_.nonEmpty).foreach { fp =>
-      if (bindingCacheFingerprint.getAndSet(fp) != fp) bindingCache.clear()
+  private def observeCorpus(step: Json): Unit = {
+    val names = step.hcursor.downField("redeployed").as[Vector[Json]].getOrElse(Vector.empty)
+      .flatMap(_.hcursor.get[String]("machine").toOption)
+      .filter(_.nonEmpty)
+      .toSet
+    if (names.nonEmpty) {
+      bindingCache.foreach { case (id, m) =>
+        if (names.contains(id) || m.hcursor.get[String]("name").exists(names.contains)) {
+          bindingCache.remove(id)
+        }
+      }
     }
+  }
 
   private val hkScope = new HealthKitScope
 
@@ -976,7 +983,7 @@ class PerceptionRoutes(
         }
         // The OSRE cells this push produced, read before the reply is narrowed
         // (ARBITER_CONTRACT.md §4.4b).
-        // A re-deployment moves the corpus fingerprint: the binding cache goes with it.
+        // Drop only redeployed machines from the binding cache; keep unchanged entries warm.
         observeCorpus(parsed)
         // Step k has committed: the mutation Sources inject here, before
         // ISRE(k+1) is presented (#972).
