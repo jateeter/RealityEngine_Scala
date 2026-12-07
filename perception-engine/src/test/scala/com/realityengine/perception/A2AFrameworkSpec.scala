@@ -341,7 +341,7 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
 
       val tlsSvc = new A2AService("inst-scala-tls", 5701, Map("RE_TLS" -> "on"))
       val tlsFail = tlsSvc.dispatchA2a(
-        Json.obj("dispatchId" -> "disp-tls-fail".asJson, "targetUrl" -> "http://127.0.0.1:8090".asJson),
+        Json.obj("dispatchId" -> "disp-tls-fail".asJson, "targetUrl" -> "http://a2a-negative.invalid:8090".asJson), // insecure-transport: negative-test
       )
       tlsFail.hcursor.get[String]("status").toOption shouldBe Some("failed")
       tlsFail.hcursor.get[String]("error").getOrElse("") should include("tls_profile_violation")
