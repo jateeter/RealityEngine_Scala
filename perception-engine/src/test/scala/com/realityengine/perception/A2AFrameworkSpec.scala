@@ -1,0 +1,294 @@
+package com.realityengine.perception
+
+import akka.http.scaladsl.model.StatusCodes
+import akka.http.scaladsl.model.headers.RawHeader
+import akka.http.scaladsl.testkit.ScalatestRouteTest
+import akka.testkit.TestProbe
+import com.realityengine.perception.a2a.{A2AFramework, A2AService}
+import com.realityengine.perception.api.PerceptionRoutes
+import com.realityengine.perception.engine.PerceptionEngine
+import com.realityengine.perception.logging.AuditConfig
+import com.realityengine.perception.store.SourceStore
+import de.heikoseeberger.akkahttpcirce.FailFastCirceSupport._
+import io.circe.Json
+import io.circe.parser.{parse => parseJson}
+import io.circe.syntax._
+import org.scalatest.matchers.should.Matchers
+import org.scalatest.wordspec.AnyWordSpec
+
+import java.nio.file.Files
+
+class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest {
+
+  import A2AFramework._
+
+  private def mustParse(s: String): Json =
+    parseJson(s).getOrElse(fail(s"Invalid test JSON: $s"))
+
+  "A2AFramework JCS, HKDF/HMAC audit chain, and CI#929 verdict signing" should {
+    "match golden V-C1/V-C2 and V-A1..V-A4 fixtures byte-for-byte" in {
+      val jcsInput = mustParse("""{"z":1.0,"a":"café","b":-0.0,"nested":{"k2":[true,false,null],"k1":42}}""")
+      jcs(jcsInput) shouldBe """{"a":"café","b":0,"nested":{"k1":42,"k2":[true,false,null]},"z":1}"""
+      sha256Jcs(jcsInput) shouldBe "3e6913e93d2d99c64a89dac3380ae67e749407faeabdb3d2baedde717fc19b4c"
+
+      val masterKey   = sha256Utf8("re-a2a-v0.1-fixture-master")
+      val instanceKey = sha256Utf8("re-a2a-v0.1-fixture-instance")
+      val sessionKey  = deriveSessionKey(masterKey, "disp-42")
+      val steps = mustParse(
+        """[
+          |  {
+          |    "hook": "steps/sessionStart",
+          |    "disposition": "allow",
+          |    "reason": "session-open",
+          |    "policyDigest": "cb61a963c6ded526ee784279f6f574760425049326c8a5331d8e4cada93861f3",
+          |    "klineRef": "kline-ifrs-99",
+          |    "clock": { "instance": "inst-cpp-1-0001", "lamport": 100, "step": 1 },
+          |    "requestPayload": { "sessionId": "disp-42", "step": 1 },
+          |    "entry": { "event": "sessionStart" }
+          |  },
+          |  {
+          |    "hook": "steps/sessionEnd",
+          |    "disposition": "allow",
+          |    "reason": "session-seal",
+          |    "policyDigest": "cb61a963c6ded526ee784279f6f574760425049326c8a5331d8e4cada93861f3",
+          |    "klineRef": "kline-ifrs-99",
+          |    "clock": { "instance": "inst-cpp-1-0001", "lamport": 105, "step": 2 },
+          |    "requestPayload": { "sessionId": "disp-42", "step": 2 },
+          |    "entry": { "event": "sessionEnd" }
+          |  }
+          |]""".stripMargin
+      ).asArray.get
+
+      val chain = buildAuditChain(steps, Some(sessionKey))
+      chain.size shouldBe 2
+      chain(0).hcursor.get[String]("chainHash").toOption shouldBe
+        Some("a1b1d844757e959b534cb1efd97c1dd4544ad551bf91b17b31ca1608cc65513c")
+      chain(0).hcursor.get[String]("signature").toOption shouldBe
+        Some("ad12c69b15e410c3ad51921c61d91c9994fddd5c3884a68bdcc0170dddfc74b4")
+      chain(1).hcursor.get[String]("chainHash").toOption shouldBe
+        Some("b49bf9e3393a17b62849d78198f62d1aa1cb7c4e43fbdc6b7d6f48ab1a696c17")
+      chain(1).hcursor.get[String]("signature").toOption shouldBe
+        Some("ed40a9cfe63762a0181afd5e497d19cafaab542be4827383f806d7c2299247d4")
+      verifyAuditChain(chain, Some(sessionKey)) shouldBe empty
+
+      val tampered = chain.updated(0, chain(0).mapObject(_.add("signature", ("f" * 64).asJson)))
+      verifyAuditChain(tampered, Some(sessionKey)) should not be empty
+
+      val vote = mustParse(
+        """{
+          |  "voteId": "vote-77",
+          |  "instanceUuid": "inst-cpp-1-0001",
+          |  "corpusDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          |  "contextDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          |  "verdict": "allow"
+          |}""".stripMargin
+      ).mapObject(_.add("chainHash", chain(1).hcursor.downField("chainHash").focus.get))
+      val sig = signInstanceVerdict(instanceKey, vote)
+      sig shouldBe "2c6818d8dd9bb442fdcc2b9dd1a93ffece8209e4bdf8b89c6e6dd1476d531479"
+      verifyInstanceVerdict(instanceKey, vote, sig) shouldBe true
+      verifyInstanceVerdict(instanceKey, vote, "0" * 64) shouldBe false
+    }
+  }
+
+  "A2AFramework K7 policy evaluator" should {
+    "match golden V-G2 and negative V-G1/V-G3/V-G4/V-G5 fixtures" in {
+      val clock = mustParse("""{"instance":"inst-cpp-1-0001","lamport":200,"step":3}""")
+      val pol = mustParse(
+        """{
+          |  "policyVersion": "re-a2a-policy-v0.1",
+          |  "default": { "disposition": "deny", "reason": "no-rule" },
+          |  "rules": [
+          |    {
+          |      "id": "allow-reply-from-langstack",
+          |      "hook": "steps/userMessage",
+          |      "when": {
+          |        "all": [
+          |          { "field": "caller.service", "op": "eq", "value": "localLangChainStack" },
+          |          { "field": "extension.dispatch.skill", "op": "in", "value": ["re.reply"] }
+          |        ]
+          |      },
+          |      "then": { "disposition": "allow", "reason": "langstack-reply" }
+          |    },
+          |    {
+          |      "id": "ask-high-risk-trigger",
+          |      "hook": "steps/agentTrigger",
+          |      "when": { "field": "target.tier", "op": "eq", "value": "privileged" },
+          |      "then": { "disposition": "ask", "reason": "requires-distinct-approver" }
+          |    },
+          |    {
+          |      "id": "allow-commit",
+          |      "hook": "steps/memoryStore",
+          |      "when": { "field": "caller.service", "op": "eq", "value": "localLangChainStack" },
+          |      "then": { "disposition": "allow", "reason": "commit-ok" }
+          |    }
+          |  ]
+          |}""".stripMargin
+      )
+      validatePolicy(pol) shouldBe empty
+      policyDigest(pol) shouldBe "cb61a963c6ded526ee784279f6f574760425049326c8a5331d8e4cada93861f3"
+
+      val c1 = evaluatePolicy(Some(pol), "steps/userMessage",
+        mustParse("""{"request":{"requestId":"req-1","sessionId":"disp-42"},"caller":{"service":"localLangChainStack"},"extension":{"dispatch":{"skill":"re.reply"}}}"""),
+        clock = Some(clock))
+      c1.decision.hcursor.get[String]("disposition").toOption shouldBe Some("allow")
+      c1.decision.hcursor.get[String]("reason").toOption shouldBe Some("langstack-reply")
+
+      val c2 = evaluatePolicy(Some(pol), "steps/agentTrigger",
+        mustParse("""{"request":{"requestId":"req-2","sessionId":"disp-42"},"target":{"tier":"privileged"}}"""),
+        clock = Some(clock))
+      c2.decision.hcursor.get[String]("disposition").toOption shouldBe Some("ask")
+
+      val c3 = evaluatePolicy(Some(pol), "steps/userMessage",
+        mustParse("""{"request":{"requestId":"req-3","sessionId":"disp-42"},"caller":{"service":"unknownExternal"}}"""),
+        clock = Some(clock))
+      c3.decision.hcursor.get[String]("disposition").toOption shouldBe Some("deny")
+
+      val c4 = evaluatePolicy(Some(pol), "steps/memoryStore",
+        mustParse("""{"request":{"requestId":"req-4","sessionId":"disp-42"},"caller":{"service":"localLangChainStack"},"values":{"risk":0.75}}"""),
+        clock = Some(clock))
+      c4.decision.hcursor.get[String]("disposition").toOption shouldBe Some("allow")
+      c4.effectivePayload.hcursor.downField("values").get[Double]("risk").toOption shouldBe Some(0.75)
+
+      evaluatePolicy(None, "steps/userMessage", Json.obj()).decision.hcursor.get[String]("reason").toOption shouldBe
+        Some("missing_policy_fail_closed")
+
+      val badMod = mustParse(
+        """{
+          |  "policyVersion": "re-a2a-policy-v0.1",
+          |  "default": { "disposition": "deny", "reason": "no-rule" },
+          |  "rules": [
+          |    {
+          |      "id": "bad-modify-commit",
+          |      "hook": "steps/memoryStore",
+          |      "when": { "field": "caller.service", "op": "eq", "value": "localLangChainStack" },
+          |      "then": { "disposition": "modify", "redact": ["prompt.text"] }
+          |    },
+          |    {
+          |      "id": "bad-modify-immutable",
+          |      "hook": "steps/userMessage",
+          |      "when": { "field": "caller.service", "op": "eq", "value": "localLangChainStack" },
+          |      "then": { "disposition": "modify", "redact": ["values.risk"] }
+          |    }
+          |  ]
+          |}""".stripMargin
+      )
+      validatePolicy(badMod) should not be empty
+      evaluatePolicy(Some(badMod), "steps/memoryStore",
+        mustParse("""{"request":{"requestId":"m1","sessionId":"s2"},"caller":{"service":"localLangChainStack"}}"""))
+        .decision.hcursor.get[String]("reason").toOption shouldBe Some("modify_unsupported")
+      evaluatePolicy(Some(badMod), "steps/userMessage",
+        mustParse("""{"request":{"requestId":"m2","sessionId":"s2"},"caller":{"service":"localLangChainStack"}}"""))
+        .decision.hcursor.get[String]("reason").toOption shouldBe Some("modify_immutable_field_refused")
+
+      val badSla = mustParse(
+        """{"policyVersion":"re-a2a-policy-v0.1","default":{"disposition":"deny"},"rules":[{"id":"bad","hook":"steps/agentTrigger","when":{"field":"slaSeconds","op":"eq","value":60},"then":{"disposition":"allow"}}]}"""
+      )
+      validatePolicy(badSla) should not be empty
+
+      val rc = new ReplayCache
+      val rPol = mustParse(
+        """{"policyVersion":"re-a2a-policy-v0.1","default":{"disposition":"deny","reason":"no-rule"},"rules":[{"id":"ok","hook":"steps/userMessage","when":{"field":"caller.service","op":"eq","value":"localLangChainStack"},"then":{"disposition":"allow","reason":"ok"}}]}"""
+      )
+      val p1 = mustParse("""{"request":{"requestId":"r1","sessionId":"sr","nonce":"n1","timestampMs":1765056000000},"caller":{"service":"localLangChainStack"}}""")
+      val pSkew = mustParse("""{"request":{"requestId":"r2","sessionId":"sr","nonce":"n2","timestampMs":1765055000000},"caller":{"service":"localLangChainStack"}}""")
+      evaluatePolicy(Some(rPol), "steps/userMessage", p1, replayCache = Some(rc), nowMs = Some(1765056000000L))
+        .decision.hcursor.get[String]("disposition").toOption shouldBe Some("allow")
+      evaluatePolicy(Some(rPol), "steps/userMessage", p1, replayCache = Some(rc), nowMs = Some(1765056000000L))
+        .decision.hcursor.get[String]("reason").toOption shouldBe Some("replay_detected")
+      evaluatePolicy(Some(rPol), "steps/userMessage", pSkew, replayCache = Some(rc), nowMs = Some(1765056000000L))
+        .decision.hcursor.get[String]("reason").toOption shouldBe Some("clock_skew")
+    }
+  }
+
+  "PerceptionRoutes K2 A2A endpoints" should {
+    "serve agent card, status, JSON-RPC /a2a, asks guard, and parked/unparked dispatch statuses" in {
+      val tmpDir = Files.createTempDirectory("scala-pe-a2a-spec")
+      val engine = new PerceptionEngine(64)
+      val store  = new SourceStore(tmpDir.toString)
+      val probe  = TestProbe()
+      val peRoutes = new PerceptionRoutes(
+        engine           = engine,
+        store            = store,
+        broadcastActor   = probe.ref,
+        realityEngineUrl = "https://127.0.0.1:5001",
+        auditCfg         = AuditConfig(enabled = false, level = 0, service = "perception-engine"),
+      )
+
+      Get("/.well-known/agent-card.json") ~> peRoutes.routes ~> check {
+        status shouldBe StatusCodes.OK
+        val card = responseAs[Json]
+        card.hcursor.get[String]("version").toOption shouldBe Some("1.0.1")
+        val exts = card.hcursor.downField("capabilities").downField("extensions").as[Vector[Json]].getOrElse(Vector.empty)
+        exts.exists(e =>
+          e.hcursor.get[String]("uri").toOption.contains(ExtensionUri) &&
+          e.hcursor.get[Boolean]("required").toOption.contains(true)
+        ) shouldBe true
+      }
+
+      Get("/api/integrations/a2a/status") ~> peRoutes.routes ~> check {
+        status shouldBe StatusCodes.OK
+        val st = responseAs[Json]
+        st.hcursor.get[String]("reA2aVersion").toOption shouldBe Some("re-a2a-v0.1")
+        st.hcursor.get[String]("acsVersion").toOption shouldBe Some("0.1.5")
+        st.hcursor.get[Boolean]("enabled").toOption shouldBe Some(true)
+      }
+
+      Get("/api/integrations/a2a/asks") ~> peRoutes.routes ~> check {
+        status shouldBe StatusCodes.OK
+        responseAs[Json].hcursor.downField("asks").as[Vector[Json]].isRight shouldBe true
+      }
+
+      val verHdr = RawHeader("A2A-Version", "1.0")
+      val extHdr = RawHeader("A2A-Extensions", ExtensionUri)
+      val askBody = Json.obj(
+        "jsonrpc" -> "2.0".asJson,
+        "id"      -> "rpc-ask".asJson,
+        "method"  -> "message/send".asJson,
+        "params"  -> Json.obj(
+          "message" -> Json.obj(
+            "messageId" -> "m-ask-1".asJson,
+            "contextId" -> "sess-ask".asJson,
+            "metadata"  -> Json.obj(
+              ExtensionUri -> Json.obj(
+                "dispatch" -> Json.obj(
+                  "dispatchId"       -> "d-ask-1".asJson,
+                  "preparer"         -> "prep-1".asJson,
+                  "requiresApproval" -> true.asJson,
+                ),
+                "context" -> Json.obj("scope" -> "frame".asJson, "contextId" -> "sess-ask".asJson),
+              )
+            ),
+          )
+        ),
+      )
+
+      var askId = ""
+      Post("/a2a", askBody).withHeaders(verHdr, extHdr) ~> peRoutes.routes ~> check {
+        status shouldBe StatusCodes.OK
+        val doc = responseAs[Json]
+        askId = doc.hcursor.downField("result").get[String]("askId").getOrElse("")
+        askId should not be empty
+        doc.hcursor.downField("result").downField("task").downField("status").get[String]("state").toOption shouldBe
+          Some("TASK_STATE_INPUT_REQUIRED")
+      }
+
+      // Self-approval returns 403
+      Post(s"/api/integrations/a2a/asks/$askId", Json.obj("decision" -> "approve".asJson, "approver" -> "prep-1".asJson)) ~> peRoutes.routes ~> check {
+        status shouldBe StatusCodes.Forbidden
+      }
+
+      // Distinct approver succeeds 200
+      Post(s"/api/integrations/a2a/asks/$askId", Json.obj("decision" -> "approve".asJson, "approver" -> "rev-2".asJson)) ~> peRoutes.routes ~> check {
+        status shouldBe StatusCodes.OK
+        responseAs[Json].hcursor.downField("ask").get[String]("status").toOption shouldBe Some("approved")
+      }
+
+      // PATCH dispatch record supports parked and unparked statuses
+      val baseRec = mustParse("""{"id":"d1","status":"recorded","attempts":0}""")
+      val parked = PerceptionRoutes.patchDispatchRecord(baseRec, mustParse("""{"status":"parked"}"""), 10L)
+      parked.hcursor.get[String]("status").toOption shouldBe Some("parked")
+      val unparked = PerceptionRoutes.patchDispatchRecord(parked, mustParse("""{"status":"unparked"}"""), 11L)
+      unparked.hcursor.get[String]("status").toOption shouldBe Some("unparked")
+    }
+  }
+}
