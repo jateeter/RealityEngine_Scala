@@ -8,7 +8,7 @@ This repo contains the Scala/Akka Reality Engine and standalone Scala Perception
 
 ## Development Rules
 
-- Keep RE routes, PE routes, JSON codecs, machine loading, actor state, and source store behavior aligned with C++ and LSP.
+- Keep RE routes, PE routes, K2 A2A routes (`docs/A2A_FRAMEWORK.md`), JSON codecs, machine loading, actor state, and source store behavior aligned with C++ and LSP.
 - Treat generated machine bindings as derived code unless the user asks for generated updates.
 - Use Metals/sbt conventions and existing Makefile targets inside `perception-engine`.
 - Be careful with smoke tests that mutate active state before parity checks.

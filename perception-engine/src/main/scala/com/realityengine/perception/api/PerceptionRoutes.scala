@@ -29,6 +29,7 @@ import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import com.realityengine.perception.logging.{AuditConfig, AuditLogger}
+import com.realityengine.perception.a2a.A2AService
 import com.realityengine.perception.triggers.TriggerDispatcher
 import com.realityengine.perception.healthkit.HealthKitScope
 
@@ -98,6 +99,47 @@ class PerceptionRoutes(
   sys.env.get("PE_FRAME_STARTER").filter(_.nonEmpty).foreach { role =>
     frameStarter.set(Some(Json.fromString(role)), sys.env.get("PE_FRAME_ORACLE").filter(_.nonEmpty).map(Json.fromString))
       .foreach { case (_, why) => System.err.println(s"frame starter: PE_FRAME_STARTER=$role refused: $why") }
+  }
+
+  // K2 / K7 / K8 A2A Framework service (RealityEngine_CI re-a2a-v0.1, #256, #237).
+  private val a2aListenPort: Int =
+    sys.env.get("PERCEPTION_ENGINE_PORT").orElse(sys.env.get("PORT")).flatMap(_.toIntOption).getOrElse(5000)
+  val a2aService: A2AService = new A2AService(
+    com.realityengine.perception.clock.ParticipantClock.clock.instance,
+    a2aListenPort,
+  )
+
+  private def updateDispatchStatus(dispatchId: String, status: String): Unit = {
+    val now = System.currentTimeMillis()
+    val patchBody = Json.obj("status" -> status.asJson)
+    val updated = dispatchLedger.updateAndGet(_.map { r =>
+      if (r.hcursor.get[String]("id").toOption.contains(dispatchId))
+        PerceptionRoutes.patchDispatchRecord(r, patchBody, now)
+      else r
+    })
+    updated.find(_.hcursor.get[String]("id").toOption.contains(dispatchId)).foreach { r =>
+      broadcast(Json.obj(
+        "type"       -> "dispatch.record.updated".asJson,
+        "dispatchId" -> dispatchId.asJson,
+        "status"     -> r.hcursor.downField("status").focus.getOrElse(Json.Null),
+        "target"     -> r.hcursor.downField("target").focus.getOrElse(Json.Null),
+        "attempts"   -> r.hcursor.downField("attempts").focus.getOrElse(Json.fromInt(0)),
+        "timestamp"  -> now.asJson,
+      ))
+    }
+  }
+
+  private def completeA2a(status: Int, body: Json): Route = {
+    val sc = status match {
+      case 200 => StatusCodes.OK
+      case 400 => StatusCodes.BadRequest
+      case 403 => StatusCodes.Forbidden
+      case 404 => StatusCodes.NotFound
+      case 409 => StatusCodes.Conflict
+      case 503 => StatusCodes.ServiceUnavailable
+      case _   => StatusCodes.InternalServerError
+    }
+    complete(sc -> body)
   }
 
   // RC-5: thread-safe timer and state refs
@@ -1548,6 +1590,43 @@ class PerceptionRoutes(
         "integrations"       -> Json.arr(sourceMappings.keys.map(Json.fromString).toSeq: _*),
         "completionEndpoint" -> "/api/integrations/completions".asJson
       )) }
+    },
+    path(".well-known" / "agent-card.json") {
+      get {
+        optionalHeaderValueByName("Host") { hostOpt =>
+          val baseUrl = hostOpt.filter(_.nonEmpty).map(h => s"https://$h")
+          complete(a2aService.agentCard(baseUrl))
+        }
+      }
+    },
+    path("a2a") {
+      post {
+        extractRequest { req =>
+          entity(as[Json]) { body =>
+            val hdrs = req.headers.map(h => h.lowercaseName -> h.value).toMap
+            val (st, resBody) = a2aService.handleRpc(hdrs, body, updateDispatchStatus)
+            completeA2a(st, resBody)
+          }
+        }
+      }
+    },
+    path("api" / "integrations" / "a2a" / "status") {
+      get { complete(a2aService.statusJson()) }
+    },
+    path("api" / "integrations" / "a2a" / "asks") {
+      get {
+        parameter("status".optional) { stFilter =>
+          complete(a2aService.listAsks(stFilter))
+        }
+      }
+    },
+    path("api" / "integrations" / "a2a" / "asks" / Segment) { askId =>
+      post {
+        entity(as[Json]) { body =>
+          val (st, resBody) = a2aService.resolveAsk(askId, body, updateDispatchStatus)
+          completeA2a(st, resBody)
+        }
+      }
     },
     path("api" / "integrations" / "completions") {
       post { entity(as[Json]) { body =>

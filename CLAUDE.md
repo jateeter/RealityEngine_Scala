@@ -95,7 +95,7 @@ cd perception-engine && make e2e-healthkit-spezi
 
 ## Runtime Contract
 
-- Keep RE/PE routes and payloads aligned with C++ and LSP.
+- Keep RE/PE routes, K2 A2A routes (`docs/A2A_FRAMEWORK.md`), and payloads aligned with C++ and LSP.
 - Be careful with startup smoke tests that mutate active state before byte-equivalence checks.
 - Keep machine loading, source counts, and serialized payloads explicit when debugging parity drift.
 - Use the same ACP/OpenClaw environment defaults as the rest of the application.
