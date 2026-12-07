@@ -291,4 +291,118 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
       unparked.hcursor.get[String]("status").toOption shouldBe Some("unparked")
     }
   }
+
+  "A2AService K4-K6 and K9-K11 remainder" should {
+    "resolve directory agents, dispatch with K7/K11 checks, validate K5 frame+commit gate, wrap MCP calls, and expose telemetry/AgBOM" in {
+      val tmpDirFile = Files.createTempFile("scala-a2a-dir", ".json")
+      Files.writeString(
+        tmpDirFile,
+        """{"a2a":{"agents":{"localLangChainStack":{"url":"https://127.0.0.1:8090","mtls":true}}}}""",
+      )
+      val svc = new A2AService(
+        instanceUuid = "inst-scala-k4-0001",
+        listenPort = 5700,
+        env = Map("RE_A2A_DIRECTORY_PATH" -> tmpDirFile.toString),
+      )
+
+      try {
+        svc.resolveAgent("localLangChainStack").flatMap(_.hcursor.get[String]("url").toOption) shouldBe
+          Some("https://127.0.0.1:8090")
+        svc.resolveAgent("missing-agent") shouldBe None
+      } finally {
+        Files.deleteIfExists(tmpDirFile)
+      }
+
+      var seenUrl = ""
+      var seenMsgId = ""
+      val events = scala.collection.mutable.ArrayBuffer.empty[(String, String)]
+      val dOk = svc.dispatchA2a(
+        Json.obj("dispatchId" -> "disp-k4-1".asJson, "agentId" -> "localLangChainStack".asJson, "skill" -> "ifrs-steward".asJson),
+        onDispatchStatus = (d, s) => events += ((d, s)),
+        transportOpt = Some { (url, _, rpc) =>
+          seenUrl = url
+          seenMsgId = rpc.hcursor.downField("params").downField("message").get[String]("messageId").getOrElse("")
+          Json.obj(
+            "jsonrpc" -> "2.0".asJson,
+            "id"      -> rpc.hcursor.downField("id").focus.getOrElse(Json.Null),
+            "result"  -> Json.obj("task" -> Json.obj("id" -> "remote-scala-1".asJson, "status" -> Json.obj("state" -> "TASK_STATE_COMPLETED".asJson))),
+          )
+        },
+      )
+      dOk.hcursor.get[String]("status").toOption shouldBe Some("delivered")
+      seenUrl shouldBe "https://127.0.0.1:8090"
+      seenMsgId shouldBe "re:inst-scala-k4-0001:disp-k4-1:1"
+      events.lastOption shouldBe Some(("disp-k4-1", "delivered"))
+
+      val dAsk = svc.dispatchA2a(
+        Json.obj("dispatchId" -> "disp-k4-ask".asJson, "agentId" -> "localLangChainStack".asJson, "requiresApproval" -> true.asJson),
+      )
+      dAsk.hcursor.get[String]("status").toOption shouldBe Some("parked")
+
+      val tlsSvc = new A2AService("inst-scala-tls", 5701, Map("RE_TLS" -> "on"))
+      val tlsFail = tlsSvc.dispatchA2a(
+        Json.obj("dispatchId" -> "disp-tls-fail".asJson, "targetUrl" -> "http://127.0.0.1:8090".asJson),
+      )
+      tlsFail.hcursor.get[String]("status").toOption shouldBe Some("failed")
+      tlsFail.hcursor.get[String]("error").getOrElse("") should include("tls_profile_violation")
+
+      val hdrs = Map("a2a-version" -> "1.0", "a2a-extensions" -> ExtensionUri)
+      val badFrame = Json.obj(
+        "jsonrpc" -> "2.0".asJson,
+        "id"      -> "k5-bad".asJson,
+        "method"  -> "SendMessage".asJson,
+        "params"  -> Json.obj(
+          "message" -> Json.obj(
+            "messageId" -> "m-k5-bad".asJson,
+            "metadata"  -> Json.obj(
+              ExtensionUri -> Json.obj(
+                "profile" -> Json.arr("frame".asJson),
+                "frame"   -> Json.obj("assetId" -> "a1".asJson),
+              )
+            ),
+          )
+        ),
+      )
+      val (badCode, _) = svc.handleRpc(hdrs, badFrame)
+      badCode shouldBe 400
+
+      var commits = 0
+      val goodCommit = Json.obj(
+        "jsonrpc" -> "2.0".asJson,
+        "id"      -> "k5-good".asJson,
+        "method"  -> "SendMessage".asJson,
+        "params"  -> Json.obj(
+          "message" -> Json.obj(
+            "messageId" -> "m-k5-good".asJson,
+            "contextId" -> "sess-k5".asJson,
+            "parts"     -> Json.arr(Json.obj("data" -> Json.obj("values" -> Json.obj("risk" -> 0.25.asJson)))),
+            "metadata"  -> Json.obj(
+              ExtensionUri -> Json.obj(
+                "profile"  -> Json.arr("dispatch".asJson, "frame".asJson),
+                "dispatch" -> Json.obj("dispatchId" -> "d-k5-good".asJson),
+                "frame"    -> Json.obj("assetId" -> "asset-k5".asJson, "continuation" -> Json.obj("continuationId" -> "k1".asJson, "generation" -> 1.asJson)),
+              )
+            ),
+          )
+        ),
+      )
+      val (goodCode, _) = svc.handleRpc(hdrs, goodCommit, onCommitIngress = (_, _) => commits += 1)
+      goodCode shouldBe 200
+      commits shouldBe 1
+
+      val mcpRes = svc.wrapMcpCall(
+        "sess-mcp",
+        "resources/read",
+        Json.obj("uri" -> "https://pod.test/a.ttl".asJson),
+        executorOpt = Some((m, _) => Json.obj("method" -> m.asJson, "ok" -> true.asJson)),
+      )
+      mcpRes.hcursor.get[Boolean]("allowed").toOption shouldBe Some(true)
+      mcpRes.hcursor.get[String]("hook").toOption shouldBe Some("protocols/MCP/resources/read")
+
+      val st = svc.statusJson()
+      st.hcursor.downField("telemetry").get[Long]("dispatchesTotal").getOrElse(0L) should be >= 2L
+      st.hcursor.downField("telemetry").get[Long]("mcpCallsTotal").getOrElse(0L) should be >= 1L
+      st.hcursor.downField("agbom").get[Boolean]("mcpWrapped").toOption shouldBe Some(true)
+    }
+  }
 }

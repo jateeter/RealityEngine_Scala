@@ -1,16 +1,20 @@
 package com.realityengine.perception.a2a
 
 import com.realityengine.perception.api.CanonicalJson
+import com.realityengine.tls.LaneTls
 import io.circe.{Json, JsonObject}
 import io.circe.parser.{parse => parseJson}
 import io.circe.syntax._
 
+import java.net.{HttpURLConnection, URI}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
 import java.security.{MessageDigest, SecureRandom}
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import javax.net.ssl.HttpsURLConnection
 import scala.collection.mutable
+import scala.io.Source
 
 /** RealityEngine A2A Framework v0.1 (`re-a2a-v0.1`, A2A `1.0.1`, OWASP ACS `0.1.5`).
   *
@@ -46,9 +50,16 @@ object A2AFramework {
     "steps/toolCallRequest" -> Set("allow", "deny", "modify", "ask", "defer"),
     "steps/toolCallResult"  -> Set("allow", "deny"),
     "steps/agentResponse"   -> Set("allow", "deny"),
-    "steps/memoryStore"     -> Set("allow", "deny"),
-    "steps/turnEnd"         -> Set("allow"),
-    "steps/sessionEnd"      -> Set("allow"),
+    "steps/memoryStore"                         -> Set("allow", "deny"),
+    "steps/turnEnd"                             -> Set("allow"),
+    "steps/sessionEnd"                          -> Set("allow"),
+    "protocols/MCP/initialize"                  -> Set("allow", "deny", "ask"),
+    "protocols/MCP/resources/list"              -> Set("allow", "deny", "ask"),
+    "protocols/MCP/resources/read"              -> Set("allow", "deny", "ask"),
+    "protocols/MCP/prompts/list"                -> Set("allow", "deny", "ask"),
+    "protocols/MCP/prompts/get"                 -> Set("allow", "deny", "ask"),
+    "protocols/MCP/notifications/resources/updated" -> Set("allow", "deny", "ask"),
+    "protocols/MCP/notifications/progress"      -> Set("allow", "deny", "ask"),
   )
 
   private val secureRandom = new SecureRandom()
@@ -615,7 +626,20 @@ object A2AFramework {
           "disposition" -> "ask".asJson,
           "reason"      -> "requires-distinct-approver".asJson,
         ),
-      )
+      ),
+      Json.obj(
+        "id"   -> "ask-trigger-approval".asJson,
+        "hook" -> "steps/agentTrigger".asJson,
+        "when" -> Json.obj(
+          "field" -> "extension.dispatch.requiresApproval".asJson,
+          "op"    -> "eq".asJson,
+          "value" -> true.asJson,
+        ),
+        "then" -> Json.obj(
+          "disposition" -> "ask".asJson,
+          "reason"      -> "requires-distinct-approver".asJson,
+        ),
+      ),
     ),
   )
 }
@@ -636,6 +660,7 @@ final class A2AService(
     .orElse(env.get("INTEGRATIONS_CONFIG").filter(_.nonEmpty))
     .getOrElse("config/integrations.json")
   private var directoryAgentCount: Int = 0
+  private val directoryAgents = mutable.LinkedHashMap.empty[String, Json]
   private var policyOpt: Option[Json] = None
   private var policyError: Option[String] = None
   private var policyDigestOpt: Option[String] = None
@@ -647,6 +672,13 @@ final class A2AService(
   private val tasks = mutable.Map.empty[String, Json]
   private val taskOrder = mutable.ArrayBuffer.empty[String]
   private var sequenceCounter: Long = 0L
+  private var dispatchesTotal: Long = 0L
+  private var dispatchesDelivered: Long = 0L
+  private var dispatchesParked: Long = 0L
+  private var dispatchesFailed: Long = 0L
+  private var ingressTotal: Long = 0L
+  private var ingressCommitted: Long = 0L
+  private var mcpCallsTotal: Long = 0L
 
   loadPolicyFromEnv()
   loadDirectory()
@@ -700,7 +732,11 @@ final class A2AService(
     }
   }
 
-  private def loadDirectory(): Unit = {
+  def loadDirectory(overridePath: String = ""): Unit = lock.synchronized {
+    if (overridePath.nonEmpty) {
+      directoryPath = overridePath
+    }
+    directoryAgents.clear()
     directoryAgentCount = 0
     try {
       val path = Paths.get(directoryPath)
@@ -708,14 +744,52 @@ final class A2AService(
         val raw = Files.readString(path, StandardCharsets.UTF_8)
         parseJson(raw).toOption.foreach { doc =>
           val c = doc.hcursor
-          val agentsFocus = c.downField("a2aAgents").focus
-          directoryAgentCount = agentsFocus.flatMap(_.asObject).map(_.size)
-            .orElse(agentsFocus.flatMap(_.asArray).map(_.size))
-            .orElse(c.downField("integrations").as[Vector[Json]].toOption.map(_.size))
-            .getOrElse(0)
+          c.downField("a2a").downField("agents").focus.flatMap(_.asObject).foreach { obj =>
+            obj.toIterable.foreach { case (k, v) =>
+              if (k.nonEmpty && v.isObject) directoryAgents(k) = v
+            }
+          }
+          c.downField("a2aAgents").focus.foreach { agentsFocus =>
+            agentsFocus.asObject.foreach { obj =>
+              obj.toIterable.foreach { case (k, v) =>
+                if (k.nonEmpty && v.isObject && !directoryAgents.contains(k)) directoryAgents(k) = v
+              }
+            }
+            agentsFocus.asArray.foreach { arr =>
+              arr.foreach { entry =>
+                val ec = entry.hcursor
+                val key = ec.get[String]("agentId").toOption.filter(_.nonEmpty)
+                  .orElse(ec.get[String]("id").toOption.filter(_.nonEmpty))
+                  .orElse(ec.get[String]("name").toOption.filter(_.nonEmpty))
+                  .getOrElse("")
+                if (key.nonEmpty && !directoryAgents.contains(key)) directoryAgents(key) = entry
+              }
+            }
+          }
+          c.downField("integrations").as[Vector[Json]].toOption.foreach { items =>
+            items.foreach { entry =>
+              val ec = entry.hcursor
+              val typ = ec.get[String]("type").getOrElse("")
+              val proto = ec.get[String]("protocol").getOrElse("")
+              val a2aBlock = ec.downField("a2a").focus.filter(_.isObject)
+              val key = ec.get[String]("a2aAgentId").toOption.filter(_.nonEmpty)
+                .orElse(ec.get[String]("agentId").toOption.filter(_.nonEmpty))
+                .orElse(ec.get[String]("id").toOption.filter(_.nonEmpty))
+                .orElse(ec.get[String]("name").toOption.filter(_.nonEmpty))
+                .getOrElse("")
+              if (key.nonEmpty && (typ == "a2a" || proto == "a2a" || a2aBlock.isDefined) && !directoryAgents.contains(key)) {
+                directoryAgents(key) = a2aBlock.getOrElse(entry)
+              }
+            }
+          }
+          directoryAgentCount = directoryAgents.size
         }
       }
     } catch { case _: Exception => directoryAgentCount = 0 }
+  }
+
+  def resolveAgent(agentId: String): Option[Json] = lock.synchronized {
+    if (agentId.isEmpty) None else directoryAgents.get(agentId)
   }
 
   def setPolicy(policy: Json): Unit = lock.synchronized {
@@ -774,8 +848,25 @@ final class A2AService(
       "directory"     -> Json.obj(
         "path"       -> directoryPath.asJson,
         "agentCount" -> directoryAgentCount.asJson,
+        "agents"     -> directoryAgents.keys.toVector.asJson,
       ),
       "openSessions"  -> sessionChains.size.asJson,
+      "telemetry"     -> Json.obj(
+        "dispatchesTotal"     -> dispatchesTotal.asJson,
+        "dispatchesDelivered" -> dispatchesDelivered.asJson,
+        "dispatchesParked"    -> dispatchesParked.asJson,
+        "dispatchesFailed"    -> dispatchesFailed.asJson,
+        "ingressTotal"        -> ingressTotal.asJson,
+        "ingressCommitted"    -> ingressCommitted.asJson,
+        "mcpCallsTotal"       -> mcpCallsTotal.asJson,
+      ),
+      "agbom"         -> Json.obj(
+        "reA2aVersion" -> ReA2aVersion.asJson,
+        "a2aVersion"   -> A2aVersion.asJson,
+        "acsVersion"   -> AcsVersion.asJson,
+        "mcpWrapped"   -> true.asJson,
+        "tlsProfile"   -> "TLSv1.3".asJson,
+      ),
       "instanceUuid"  -> instanceUuid.asJson,
     )
   }
@@ -905,19 +996,388 @@ final class A2AService(
     (200, Json.obj("success" -> true.asJson, "ask" -> updatedAsk))
   }
 
+  private def validateFrameProfile(ext: Json): Option[String] = {
+    val ec = ext.hcursor
+    val profileField = ec.downField("profile").focus
+    val hasFrameProfile = profileField.exists { p =>
+      p.asString.contains("frame") ||
+      p.asArray.exists(_.exists(_.asString.contains("frame")))
+    }
+    if (!hasFrameProfile && ec.downField("frame").focus.isEmpty) {
+      return None
+    }
+    val frame = ec.downField("frame").focus.filter(_.isObject).getOrElse(
+      return Some("frame extension profile requires extension.frame object")
+    )
+    val fc = frame.hcursor
+    val assetId = fc.get[String]("assetId").getOrElse("")
+    val contId = fc.downField("continuation").get[String]("continuationId").getOrElse("")
+    if (assetId.isEmpty || contId.isEmpty) {
+      return Some("frame extension profile requires frame.assetId and frame.continuation.continuationId")
+    }
+    None
+  }
+
+  private def extractCommitValues(msg: Json): Option[Json] = {
+    msg.hcursor.downField("parts").as[Vector[Json]].toOption.flatMap { parts =>
+      parts.flatMap { part =>
+        part.hcursor.downField("data").downField("values").focus.filter(_.isObject)
+      }.headOption
+    }
+  }
+
+  private def envGet(name: String): String =
+    env.get(name).orElse(sys.env.get(name)).map(_.trim).getOrElse("")
+
+  private def tlsProfileActive: Boolean =
+    envGet("RE_TLS").equalsIgnoreCase("on") ||
+    envGet("RE_TLS_CA").nonEmpty ||
+    envGet("RE_TLS_CERT").nonEmpty
+
+  private def defaultHttpTransport(url: String, headers: Map[String, String], rpc: Json): Json = {
+    val conn = URI.create(url).toURL.openConnection().asInstanceOf[HttpURLConnection]
+    conn match {
+      case https: HttpsURLConnection =>
+        val caOpt = Option(envGet("RE_TLS_CA")).filter(_.nonEmpty)
+        val certOpt = Option(envGet("RE_TLS_CERT")).filter(_.nonEmpty)
+        val keyOpt = Option(envGet("RE_TLS_KEY")).filter(_.nonEmpty)
+        if (caOpt.isDefined) {
+          val own = for {
+            cert <- certOpt
+            key  <- keyOpt
+            ca   <- caOpt
+          } yield LaneTls.Settings(cert, key, ca, Option(envGet("RE_TLS_CRL")).filter(_.nonEmpty))
+          val host = URI.create(url).getHost
+          if (LaneTls.isInternalHost(host)) {
+            https.setSSLSocketFactory(LaneTls.internalSocketFactory(caOpt.get, Option(envGet("RE_TLS_CRL")).filter(_.nonEmpty), own))
+          } else {
+            LaneTls.customizeConnection(https)
+          }
+        } else {
+          LaneTls.customizeConnection(https)
+        }
+      case _ => ()
+    }
+    conn.setRequestMethod("POST")
+    conn.setConnectTimeout(15000)
+    conn.setReadTimeout(15000)
+    conn.setDoOutput(true)
+    conn.setRequestProperty("Content-Type", "application/json")
+    headers.foreach { case (k, v) => conn.setRequestProperty(k, v) }
+    val payloadBytes = rpc.noSpaces.getBytes(StandardCharsets.UTF_8)
+    val os = conn.getOutputStream
+    try {
+      os.write(payloadBytes)
+      os.flush()
+    } finally {
+      os.close()
+    }
+    val statusCode = conn.getResponseCode
+    val stream = if (statusCode >= 400) conn.getErrorStream else conn.getInputStream
+    val respText = if (stream != null) {
+      val src = Source.fromInputStream(stream, StandardCharsets.UTF_8.name())
+      try src.mkString finally src.close()
+    } else ""
+    if (respText.nonEmpty) {
+      parseJson(respText) match {
+        case Right(parsed) if statusCode < 400 => parsed
+        case Right(parsed) =>
+          Json.obj("error" -> Json.obj("code" -> (-32000).asJson, "message" -> s"HTTP $statusCode".asJson, "data" -> parsed))
+        case Left(_) if statusCode < 400 => Json.obj("raw" -> respText.asJson)
+        case Left(_) =>
+          Json.obj("error" -> Json.obj("code" -> (-32000).asJson, "message" -> s"HTTP $statusCode: $respText".asJson))
+      }
+    } else if (statusCode < 400) {
+      Json.obj()
+    } else {
+      Json.obj("error" -> Json.obj("code" -> (-32000).asJson, "message" -> s"HTTP $statusCode".asJson))
+    }
+  }
+
+  def dispatchA2a(
+    request: Json,
+    onDispatchStatus: (String, String) => Unit = (_, _) => (),
+    transportOpt: Option[(String, Map[String, String], Json) => Json] = None,
+  ): Json = {
+    if (!request.isObject) {
+      lock.synchronized { dispatchesTotal += 1; dispatchesFailed += 1 }
+      return Json.obj("status" -> "failed".asJson, "error" -> "dispatch request must be a JSON object".asJson)
+    }
+    val rc = request.hcursor
+    val agentId = rc.get[String]("agentId").getOrElse("")
+    val reqTargetUrl = rc.get[String]("targetUrl").toOption.filter(_.nonEmpty)
+      .orElse(rc.get[String]("url").toOption.filter(_.nonEmpty))
+      .getOrElse("")
+    val skill = rc.get[String]("skill").getOrElse("perception-dispatch")
+    val sessionId = rc.get[String]("contextId").toOption.filter(_.nonEmpty)
+      .orElse(rc.get[String]("sessionId").toOption.filter(_.nonEmpty))
+      .getOrElse("default")
+    val preparer = rc.get[String]("preparer").toOption.filter(_.nonEmpty).getOrElse(instanceUuid)
+    val requiresApproval = rc.get[Boolean]("requiresApproval").getOrElse(false)
+    val attempt = rc.get[Long]("attempt").getOrElse(1L)
+
+    val agentMeta = if (agentId.nonEmpty) resolveAgent(agentId) else None
+    val targetUrl = if (reqTargetUrl.nonEmpty) reqTargetUrl
+      else agentMeta.flatMap(_.hcursor.get[String]("url").toOption).getOrElse("")
+
+    var dispatchId = rc.get[String]("dispatchId").getOrElse("")
+    var decision = Json.Null
+    var auditEntry = Json.Null
+    var askId = ""
+    var seqNum = 0L
+
+    lock.synchronized {
+      dispatchesTotal += 1
+      sequenceCounter += 1L
+      seqNum = sequenceCounter
+      if (dispatchId.isEmpty) dispatchId = s"disp-$seqNum"
+      val now = System.currentTimeMillis()
+      val clock = Json.obj("instance" -> instanceUuid.asJson, "lamport" -> seqNum.asJson, "step" -> seqNum.asJson)
+      val extDisp = Json.obj(
+        "dispatchId"       -> dispatchId.asJson,
+        "preparer"         -> preparer.asJson,
+        "requiresApproval" -> requiresApproval.asJson,
+        "agentId"          -> agentId.asJson,
+        "skill"            -> skill.asJson,
+        "instanceUuid"     -> instanceUuid.asJson,
+      )
+      val evalPayload = Json.obj(
+        "request" -> Json.obj(
+          "requestId"   -> s"trig-$dispatchId-$attempt".asJson,
+          "sessionId"   -> sessionId.asJson,
+          "nonce"       -> rc.get[String]("nonce").getOrElse("").asJson,
+          "timestampMs" -> now.asJson,
+        ),
+        "caller"    -> rc.downField("caller").focus.filter(_.isObject).getOrElse(Json.obj("service" -> "perception-engine".asJson)),
+        "extension" -> Json.obj("dispatch" -> extDisp),
+      )
+      val evalRes = evaluatePolicy(policyOpt, "steps/agentTrigger", evalPayload, clock = Some(clock), nowMs = Some(now))
+      decision = evalRes.decision
+      auditEntry = appendSessionAuditLocked(sessionId, "steps/agentTrigger", evalPayload, decision, clock)
+      val disposition = decision.hcursor.get[String]("disposition").getOrElse("deny")
+      if (disposition == "ask") {
+        askId = s"ask-$seqNum"
+        val askObj = Json.obj(
+          "askId"        -> askId.asJson,
+          "dispatchId"   -> dispatchId.asJson,
+          "sessionId"    -> sessionId.asJson,
+          "hook"         -> "steps/agentTrigger".asJson,
+          "reason"       -> decision.hcursor.get[String]("reason").getOrElse("").asJson,
+          "requestHash"  -> auditEntry.hcursor.downField("requestHash").focus.getOrElse(Json.Null),
+          "policyDigest" -> decision.hcursor.downField("policyDigest").focus.getOrElse(Json.Null),
+          "preparer"     -> preparer.asJson,
+          "status"       -> "pending".asJson,
+        )
+        asks(askId) = askObj
+        askOrder += askId
+        while (askOrder.size > 256) {
+          asks.remove(askOrder.remove(0))
+        }
+        dispatchesParked += 1
+        onDispatchStatus(dispatchId, "parked")
+        return Json.obj(
+          "status"     -> "parked".asJson,
+          "dispatchId" -> dispatchId.asJson,
+          "askId"      -> askId.asJson,
+          "decision"   -> decision,
+          "audit"      -> auditEntry,
+        )
+      }
+      if (disposition == "defer") {
+        dispatchesParked += 1
+        onDispatchStatus(dispatchId, "parked")
+        return Json.obj("status" -> "parked".asJson, "dispatchId" -> dispatchId.asJson, "decision" -> decision, "audit" -> auditEntry)
+      }
+      if (disposition == "deny") {
+        dispatchesFailed += 1
+        onDispatchStatus(dispatchId, "failed")
+        return Json.obj("status" -> "failed".asJson, "dispatchId" -> dispatchId.asJson, "error" -> "policy_denied".asJson, "decision" -> decision, "audit" -> auditEntry)
+      }
+    }
+
+    if (targetUrl.isEmpty) {
+      lock.synchronized { dispatchesFailed += 1 }
+      onDispatchStatus(dispatchId, "failed")
+      return Json.obj("status" -> "failed".asJson, "dispatchId" -> dispatchId.asJson, "error" -> "missing_target_url".asJson, "audit" -> auditEntry)
+    }
+
+    val agentMtls = agentMeta.exists(_.hcursor.get[Boolean]("mtls").getOrElse(false))
+    val tlsRequired = tlsProfileActive || agentMtls
+    if (tlsRequired && !targetUrl.toLowerCase.startsWith("https://")) {
+      lock.synchronized { dispatchesFailed += 1 }
+      onDispatchStatus(dispatchId, "failed")
+      return Json.obj(
+        "status"     -> "failed".asJson,
+        "dispatchId" -> dispatchId.asJson,
+        "error"      -> "tls_profile_violation: HTTPS required when RE_TLS=on or mtls=true".asJson,
+        "audit"      -> auditEntry,
+      )
+    }
+    if (transportOpt.isEmpty && tlsRequired && envGet("RE_TLS").equalsIgnoreCase("on")) {
+      val ca = envGet("RE_TLS_CA")
+      val cert = envGet("RE_TLS_CERT")
+      val key = envGet("RE_TLS_KEY")
+      if (ca.isEmpty || cert.isEmpty || key.isEmpty ||
+          !Files.isRegularFile(Paths.get(ca)) ||
+          !Files.isRegularFile(Paths.get(cert)) ||
+          !Files.isRegularFile(Paths.get(key))) {
+        lock.synchronized { dispatchesFailed += 1 }
+        onDispatchStatus(dispatchId, "failed")
+        return Json.obj(
+          "status"     -> "failed".asJson,
+          "dispatchId" -> dispatchId.asJson,
+          "error"      -> "tls_profile_violation: missing mTLS CA/cert/key under RE_TLS=on".asJson,
+          "audit"      -> auditEntry,
+        )
+      }
+    }
+
+    val messageId = s"re:$instanceUuid:$dispatchId:$attempt"
+    val baseExt = Json.obj(
+      "dispatch" -> Json.obj(
+        "dispatchId"   -> dispatchId.asJson,
+        "preparer"     -> preparer.asJson,
+        "instanceUuid" -> instanceUuid.asJson,
+        "agentId"      -> agentId.asJson,
+        "skill"        -> skill.asJson,
+      ),
+      "context" -> Json.obj("scope" -> "dispatch".asJson, "contextId" -> sessionId.asJson),
+    )
+    val parts = rc.downField("parts").focus.filter(_.isArray).getOrElse(
+      rc.downField("payload").focus.map(p => Json.arr(Json.obj("data" -> p))).getOrElse(Json.arr())
+    )
+    val rpc = Json.obj(
+      "jsonrpc" -> "2.0".asJson,
+      "id"      -> messageId.asJson,
+      "method"  -> "message/send".asJson,
+      "params"  -> Json.obj(
+        "message" -> Json.obj(
+          "messageId" -> messageId.asJson,
+          "contextId" -> sessionId.asJson,
+          "role"      -> "user".asJson,
+          "parts"     -> parts,
+          "metadata"  -> Json.obj(ExtensionUri -> baseExt),
+        )
+      ),
+    )
+    val headers = Map("A2A-Version" -> "1.0", "A2A-Extensions" -> ExtensionUri)
+    val transportFn = transportOpt.getOrElse(defaultHttpTransport _)
+
+    val respJson = try {
+      transportFn(targetUrl, headers, rpc)
+    } catch {
+      case e: Exception =>
+        lock.synchronized { dispatchesFailed += 1 }
+        onDispatchStatus(dispatchId, "failed")
+        return Json.obj(
+          "status"     -> "failed".asJson,
+          "dispatchId" -> dispatchId.asJson,
+          "messageId"  -> messageId.asJson,
+          "targetUrl"  -> targetUrl.asJson,
+          "error"      -> s"transport_error: ${e.getMessage}".asJson,
+          "audit"      -> auditEntry,
+        )
+    }
+
+    val hasRpcErr = respJson.hcursor.downField("error").focus.exists(!_.isNull)
+    val stateStr = respJson.hcursor.downField("result").downField("task").downField("status").get[String]("state").toOption
+      .orElse(respJson.hcursor.downField("result").downField("status").get[String]("state").toOption)
+      .getOrElse("")
+    val mappedStatus =
+      if (hasRpcErr || stateStr == "TASK_STATE_FAILED" || stateStr == "TASK_STATE_CANCELED" || stateStr == "TASK_STATE_REJECTED") {
+        "failed"
+      } else if (stateStr == "TASK_STATE_INPUT_REQUIRED" || stateStr == "TASK_STATE_AUTH_REQUIRED") {
+        "parked"
+      } else {
+        "delivered"
+      }
+
+    val deliveryAudit = lock.synchronized {
+      mappedStatus match {
+        case "delivered" => dispatchesDelivered += 1
+        case "parked"    => dispatchesParked += 1
+        case _           => dispatchesFailed += 1
+      }
+      sequenceCounter += 1L
+      val s2 = sequenceCounter
+      val clock2 = Json.obj("instance" -> instanceUuid.asJson, "lamport" -> s2.asJson, "step" -> s2.asJson)
+      val rec2 = Json.obj(
+        "hook"         -> "steps/dispatchDelivery".asJson,
+        "disposition"  -> (if (mappedStatus == "failed") "deny" else "allow").asJson,
+        "reason"       -> mappedStatus.asJson,
+        "policyDigest" -> policyDigestOpt.getOrElse(GenesisPrevHash).asJson,
+        "requestId"    -> messageId.asJson,
+        "sessionId"    -> sessionId.asJson,
+        "clock"        -> clock2,
+      )
+      appendSessionAuditLocked(sessionId, "steps/dispatchDelivery", rpc, rec2, clock2)
+    }
+    onDispatchStatus(dispatchId, mappedStatus)
+    Json.obj(
+      "status"     -> mappedStatus.asJson,
+      "dispatchId" -> dispatchId.asJson,
+      "messageId"  -> messageId.asJson,
+      "targetUrl"  -> targetUrl.asJson,
+      "response"   -> respJson,
+      "audit"      -> deliveryAudit,
+    )
+  }
+
+  def wrapMcpCall(
+    sessionId: String,
+    mcpMethod: String,
+    params: Json = Json.obj(),
+    executorOpt: Option[(String, Json) => Json] = None,
+  ): Json = {
+    val hook = if (mcpMethod.startsWith("protocols/MCP/")) mcpMethod else s"protocols/MCP/$mcpMethod"
+    val (decision, auditEntry, allowed) = lock.synchronized {
+      mcpCallsTotal += 1
+      sequenceCounter += 1L
+      val seq = sequenceCounter
+      val now = System.currentTimeMillis()
+      val clock = Json.obj("instance" -> instanceUuid.asJson, "lamport" -> seq.asJson, "step" -> seq.asJson)
+      val evalPayload = Json.obj(
+        "request" -> Json.obj(
+          "requestId"   -> s"mcp-$seq".asJson,
+          "sessionId"   -> (if (sessionId.nonEmpty) sessionId else "default").asJson,
+          "timestampMs" -> now.asJson,
+        ),
+        "extension" -> Json.obj("mcp" -> Json.obj("method" -> mcpMethod.asJson, "params" -> params)),
+      )
+      val evalRes = evaluatePolicy(policyOpt, hook, evalPayload, clock = Some(clock), nowMs = Some(now))
+      val d = evalRes.decision
+      val a = appendSessionAuditLocked(if (sessionId.nonEmpty) sessionId else "default", hook, evalPayload, d, clock)
+      val ok = d.hcursor.get[String]("disposition").contains("allow")
+      (d, a, ok)
+    }
+    if (!allowed) {
+      Json.obj("allowed" -> false.asJson, "hook" -> hook.asJson, "decision" -> decision, "audit" -> auditEntry)
+    } else {
+      val execRes = executorOpt.map(_(mcpMethod, params)).getOrElse(Json.obj("method" -> mcpMethod.asJson, "ok" -> true.asJson))
+      Json.obj("allowed" -> true.asJson, "hook" -> hook.asJson, "decision" -> decision, "audit" -> auditEntry, "result" -> execRes)
+    }
+  }
+
   def handleRpc(
     headersLower: Map[String, String],
     body: Json,
     onDispatchStatus: (String, String) => Unit = (_, _) => (),
+    onCommitIngress: (Json, Json) => Unit = (_, _) => (),
   ): (Int, Json) = {
     if (!body.isObject) {
       return (400, jsonRpcError(Json.Null, -32600, "Invalid JSON-RPC request object"))
     }
     val c = body.hcursor
     val rpcId = c.downField("id").focus.getOrElse(Json.Null)
-    val method = c.get[String]("method").getOrElse("")
-    if (!c.get[String]("jsonrpc").contains("2.0") || method.isEmpty) {
+    val rawMethod = c.get[String]("method").getOrElse("")
+    if (!c.get[String]("jsonrpc").contains("2.0") || rawMethod.isEmpty) {
       return (400, jsonRpcError(rpcId, -32600, "Invalid Request: expected jsonrpc '2.0' and method"))
+    }
+    val method = rawMethod match {
+      case "SendMessage" => "message/send"
+      case "GetTask"     => "tasks/get"
+      case "CancelTask"  => "tasks/cancel"
+      case other         => other
     }
 
     headersLower.get("a2a-version").foreach { ver =>
@@ -976,6 +1436,9 @@ final class A2AService(
     if (containsForbiddenTokenKey(ext)) {
       return (400, jsonRpcError(rpcId, -32602, "token_in_extension_forbidden"))
     }
+    validateFrameProfile(ext).foreach { frameErr =>
+      return (400, jsonRpcError(rpcId, -32602, frameErr))
+    }
 
     val extCtx = ext.hcursor.downField("context").focus.getOrElse(Json.obj())
     val extDisp = ext.hcursor.downField("dispatch").focus.getOrElse(Json.obj())
@@ -994,8 +1457,13 @@ final class A2AService(
     var askId = ""
     var taskObj = Json.Null
     var disposition = ""
+    var commitDenied = false
+    var commitDecision = Json.Null
+    var commitAudit = Json.Null
+    var commitValuesOpt: Option[Json] = None
 
     lock.synchronized {
+      ingressTotal += 1
       sequenceCounter += 1L
       val seq = sequenceCounter
       val effDispatchId = if (dispatchId.nonEmpty) dispatchId else s"dispatch-$seq"
@@ -1022,6 +1490,32 @@ final class A2AService(
       decision = evalRes.decision
       auditEntry = appendSessionAuditLocked(sessionId, hook, evalPayload, decision, clock)
       disposition = decision.hcursor.get[String]("disposition").getOrElse("deny")
+
+      if (disposition != "deny" && disposition != "ask") {
+        extractCommitValues(msg).foreach { commitVals =>
+          sequenceCounter += 1L
+          val seqCommit = sequenceCounter
+          val commitClock = Json.obj("instance" -> instanceUuid.asJson, "lamport" -> seqCommit.asJson, "step" -> seqCommit.asJson)
+          val commitPayload = Json.obj(
+            "request" -> Json.obj(
+              "requestId"   -> s"$reqId-commit".asJson,
+              "sessionId"   -> sessionId.asJson,
+              "timestampMs" -> now.asJson,
+            ),
+            "extension" -> ext,
+            "values"    -> commitVals,
+          )
+          val commitRes = evaluatePolicy(policyOpt, "steps/memoryStore", commitPayload, clock = Some(commitClock), nowMs = Some(now))
+          commitDecision = commitRes.decision
+          commitAudit = appendSessionAuditLocked(sessionId, "steps/memoryStore", commitPayload, commitDecision, commitClock)
+          if (commitDecision.hcursor.get[String]("disposition").contains("allow")) {
+            ingressCommitted += 1
+            commitValuesOpt = Some(commitVals)
+          } else {
+            commitDenied = true
+          }
+        }
+      }
 
       if (disposition == "ask") {
         askId = s"ask-$seq"
@@ -1070,6 +1564,10 @@ final class A2AService(
       }
     }
 
+    if (commitDenied) {
+      return (403, jsonRpcError(rpcId, -32001, "Commit denied by steps/memoryStore", Some(Json.obj("decision" -> commitDecision, "audit" -> commitAudit))))
+    }
+    commitValuesOpt.foreach(vals => onCommitIngress(vals, ext))
     if (disposition == "deny") {
       return (403, jsonRpcError(rpcId, -32001, "Policy denied request", Some(Json.obj("decision" -> decision, "audit" -> auditEntry))))
     }
