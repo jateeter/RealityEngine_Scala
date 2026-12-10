@@ -2,9 +2,10 @@
 
 Scala implementation of the Reality Engine (RE) and Perception Engine (PE). No
 runtime is a reference implementation: each is held to `RealityEngine_CI/SURFACE_SPEC.md`
-and to 3-of-3 agreement at every observation point. Black-box equivalent to
-[`RealityEngine_CPP`](../RealityEngine_CPP) (native C++) and
-[`RealityEngine_LSP`](../RealityEngine_LSP) (Common Lisp) on the same machine JSON
+and to 5-of-5 agreement at every observation point (RealityEngine_CI#839). Black-box equivalent to
+[`RealityEngine_CPP`](../RealityEngine_CPP) (native C++),
+[`RealityEngine_LSP`](../RealityEngine_LSP) (Common Lisp),
+[`RealityEngine_Rust`](../RealityEngine_Rust) and [`RealityEngine_GO`](../RealityEngine_GO) on the same machine JSON
 corpus, governance contracts, and Prometheus metrics shape.
 The TypeScript prototype it replaced is deprecated and frozen —
 retained as the behavioral reference for core RE/PE semantics, not an active runtime
