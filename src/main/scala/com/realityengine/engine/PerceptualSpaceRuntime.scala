@@ -766,7 +766,8 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       val merged = OutputMergeTransformation.fold(
         contributors.map(_._2.vector),
         machine.outputMergeTransformation,
-        mapping.outputAlphabetTop)
+        mapping.outputAlphabetTop,
+        machine.outputAlphabet)
 
       // The event bus fires for EVERY contributing sequence, exactly as before
       // (FOLD_PLACEMENT.md §5). It is driven from the contributor list rather

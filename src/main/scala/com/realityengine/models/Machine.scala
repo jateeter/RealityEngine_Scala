@@ -77,6 +77,13 @@ class Machine(
   }
 
   private var sequences: Map[String, CriticalEventSequence] = Map.empty
+
+  /** The output alphabet as a chain: every value of the outputEvents vectors,
+    * with 0, ascending and unique. Read by the chain folds
+    * (RealityEngine_CI docs/FOLD_PLACEMENT.md). */
+  def outputAlphabet: Vector[Double] =
+    (0.0 +: sequences.values.toVector.flatMap(_.getAllVectors).flatMap(_.getOutputVectors).flatMap(_.vector))
+      .filterNot(_.isNaN).distinct.sorted
   private val arbiter = new OutputArbiter(arbiterRule)
 
   // ── COW snapshot support (Fix: clone() is O(1); sequences copied lazily in processInput) ──────
@@ -223,7 +230,7 @@ class Machine(
         val values = seqOutputsBuffer.toSeq.sortBy(_._1).flatMap(_._2).map(_.vector)
         if (values.isEmpty) None
         else OutputMergeTransformation.fold(
-          values, outputMergeTransformation, perceptualMapping.flatMap(_.outputAlphabetTop))
+          values, outputMergeTransformation, perceptualMapping.flatMap(_.outputAlphabetTop), outputAlphabet)
       }
 
     MachineTransitionResult(
