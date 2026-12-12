@@ -78,7 +78,10 @@ class RealityEvent(
       val thr          = elem.threshold
 
       // Inline comparison: returns (matched, score) without allocating a MatchResult per element.
-      val (elemMatched, elemScore): (Boolean, Double) = effectiveType match {
+      // A don't care is decided before any comparator: the element's, the
+      // machine's matchAlgorithm and an override all do not apply. The graded
+      // score is outside the match contract; it counts as a full match.
+      val (elemMatched, elemScore): (Boolean, Double) = if (elem.dontCare) (true, 1.0) else effectiveType match {
         case ComparatorType.Equals | ComparatorType.Exact =>
           val m = elem.value == inputValue
           (m, if (m) 1.0 else 0.0)

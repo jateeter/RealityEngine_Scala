@@ -114,10 +114,11 @@ object OutputMergeTransformation {
     */
   def fold(outputs: Seq[Vector[Double]],
            transformation: String,
-           chainTop: Option[Int] = None): Option[Vector[Double]] = {
+           chainTop: Option[Int] = None,
+           alphabet: Seq[Double] = Nil): Option[Vector[Double]] = {
     if (outputs.isEmpty) return None
     val name = normalise(Some(transformation))
-    if (ChainTransformations.contains(name)) foldChain(outputs, name, chainTop)
+    if (ChainTransformations.contains(name)) foldChain(outputs, name, chainTop, alphabet.toArray)
     else foldBoolean(outputs, name)
   }
 
@@ -176,7 +177,7 @@ object OutputMergeTransformation {
   /** Sentinel for "no chain top declared". Not Option, because this value is
     * read inside the per-cell loops and an Option there would allocate nothing
     * but would branch on a boxed read every iteration. */
-  private final val NoChainTop = -1L
+  private final val NoChainTop = -1.0
 
   /** Below this size, sorting the median buffer outright beats partitioning it.
     * n is the number of Reality Events a machine completed in one step, which is
@@ -187,7 +188,7 @@ object OutputMergeTransformation {
   /** What the fold does when no usable chain top was declared. */
   private sealed trait UndeclaredChainTop
   /** Fold anyway, with this k. */
-  private final case class FallBackTo(k: Long) extends UndeclaredChainTop
+  private final case class FallBackTo(k: Double) extends UndeclaredChainTop
   /** Present nothing. */
   private case object Refuse extends UndeclaredChainTop
 
@@ -198,7 +199,7 @@ object OutputMergeTransformation {
     * and AND; this engine refuses. Both are defended in their own source and
     * neither is settled — the reconciliation is being done centrally, which is
     * why this is one named function returning one value rather than a condition
-    * spread through the fold. To adopt the C++ reading, return `FallBackTo(1L)`
+    * spread through the fold. To adopt the C++ reading, return `FallBackTo(1.0)`
     * here and change nothing else.
     *
     * The case for refusing, for whoever settles it: falling back to {0,1}
@@ -220,10 +221,11 @@ object OutputMergeTransformation {
 
   private def foldChain(outputs: Seq[Vector[Double]],
                         name: String,
-                        chainTop: Option[Int]): Option[Vector[Double]] = {
+                        chainTop: Option[Int],
+                        alphabet: Array[Double]): Option[Vector[Double]] = {
     // A declared top below 1 is not a chain; treated as undeclared rather than
     // folded into a one-element alphabet nobody asked for.
-    var k: Long = chainTop.filter(_ >= 1).map(_.toLong).getOrElse(NoChainTop)
+    var k: Double = chainTop.filter(_ >= 1).map(_.toDouble).getOrElse(NoChainTop)
     if (k == NoChainTop && RequiresChainTop.contains(name)) {
       undeclaredChainTopPolicy match {
         case Refuse           => return None
@@ -235,7 +237,10 @@ object OutputMergeTransformation {
     // hands this in as whatever `sequenceResults.values.flatMap(...).toSeq`
     // produced — a List, whose apply is O(n) — and the per-cell loops below
     // index it width times.
-    val c: Array[Vector[Double]] = outputs.toArray
+    //
+    // Each cell is read as its chain member here, once (`member`), so the
+    // transforms below fold members and never see a raw cell.
+    val c: Array[Vector[Double]] = outputs.toArray.map(_.map(member(_, alphabet)))
     val n = c.length
 
     var width = 0
@@ -244,14 +249,14 @@ object OutputMergeTransformation {
 
     // ⊙'s threshold depends only on n and k, so it is computed once here rather
     // than width times inside the loop.
-    val threshold = if (name == StrongConjunction) k * (n - 1) else 0L
+    val threshold = if (name == StrongConjunction) k * (n - 1) else 0.0
 
     // One buffer for the whole fold; refilled per cell, never reallocated.
-    val buf: Array[Long] = if (name == DiscreteMedian) new Array[Long](n) else null
+    val buf: Array[Double] = if (name == DiscreteMedian) new Array[Double](n) else null
 
     // The name is matched once, out of the hot loop, so the per-cell work is a
     // single call rather than a string comparison chain.
-    val cell: Int => Long = name match {
+    val cell: Int => Double = name match {
       case Meet              => i => meet(c, n, i)
       case Join              => i => join(c, n, i, k)
       case StrongDisjunction => i => strongDisjunction(c, n, i, k)
@@ -260,7 +265,7 @@ object OutputMergeTransformation {
       case _                 => i => meet(c, n, i) // unreachable; ChainTransformations gates entry
     }
 
-    Some(Vector.tabulate(width)(i => cell(i).toDouble))
+    Some(Vector.tabulate(width)(i => cell(i)))
   }
 
   /** Read cell `i` of one contribution as a chain value.
@@ -281,12 +286,29 @@ object OutputMergeTransformation {
     * and would answer 2 where this answers 3 for an input of 2.5. Letting the
     * default decide is how the same corpus produces two severities.
     */
-  @inline private def chainValue(v: Vector[Double], i: Int): Long =
-    if (i >= v.length) 0L
+  //
+  // With the machine's output alphabet (ascending, 0 first) the member is the
+  // nearest letter of that chain instead, a tie going to the larger
+  // (RealityEngine_CI docs/FOLD_PLACEMENT.md, RealityEngine_Machines#503):
+  // IFRS declares {0, 0.5, 1}, and reading its 0.5 as the integer 1 presented a
+  // value the machine never asserted. An integer alphabet gives the same member
+  // as the integer rule. NaN is not positive and reads as 0.
+  private def member(x: Double, alphabet: Array[Double]): Double =
+    if (!(x > 0.0)) 0.0
+    else if (alphabet.isEmpty) math.round(x).toDouble
     else {
-      val x = v(i)
-      if (x <= 0.0) 0L else math.round(x)
+      var best = alphabet(0)
+      var j    = 1
+      while (j < alphabet.length) {
+        if (math.abs(alphabet(j) - x) <= math.abs(best - x)) best = alphabet(j)
+        j += 1
+      }
+      best
     }
+
+  /** Cell `i` of one contribution, already a chain member; 0 past its end. */
+  @inline private def chainValue(v: Vector[Double], i: Int): Double =
+    if (i >= v.length) 0.0 else v(i)
 
   /** meet — the weakest link, min(x_i). A single 0 vetoes.
     *
@@ -294,10 +316,10 @@ object OutputMergeTransformation {
     * bottom, which absorbs. Takes no chain top: min of chain members is a chain
     * member, so closure holds without one.
     */
-  private def meet(c: Array[Vector[Double]], n: Int, i: Int): Long = {
+  private def meet(c: Array[Vector[Double]], n: Int, i: Int): Double = {
     var out = chainValue(c(0), i)
     var j   = 1
-    while (j < n && out > 0L) {
+    while (j < n && out > 0.0) {
       val v = chainValue(c(j), i)
       if (v < out) out = v
       j += 1
@@ -319,7 +341,7 @@ object OutputMergeTransformation {
     * contributions are a corpus error either way; being wrong symmetrically is
     * the difference between a reproducible defect and a heisenbug.
     */
-  private def join(c: Array[Vector[Double]], n: Int, i: Int, k: Long): Long = {
+  private def join(c: Array[Vector[Double]], n: Int, i: Int, k: Double): Double = {
     val bounded = k != NoChainTop
     var out = chainValue(c(0), i)
     if (bounded && out > k) out = k
@@ -343,8 +365,8 @@ object OutputMergeTransformation {
     * running total only grows, so once saturated nothing behind it can change
     * the answer.
     */
-  private def strongDisjunction(c: Array[Vector[Double]], n: Int, i: Int, k: Long): Long = {
-    var total = 0L
+  private def strongDisjunction(c: Array[Vector[Double]], n: Int, i: Int, k: Double): Double = {
+    var total = 0.0
     var j     = 0
     while (j < n) {
       val v = chainValue(c(j), i)
@@ -370,17 +392,17 @@ object OutputMergeTransformation {
     * chain top could not clear the threshold.
     */
   private def strongConjunction(c: Array[Vector[Double]], n: Int, i: Int,
-                                k: Long, threshold: Long): Long = {
-    var total = 0L
+                                k: Double, threshold: Double): Double = {
+    var total = 0.0
     var j     = 0
     while (j < n) {
       val v = chainValue(c(j), i)
       total += (if (v > k) k else v)
       // Everything left can add at most k apiece.
-      if (total + (n - 1 - j) * k <= threshold) return 0L
+      if (total + (n - 1 - j) * k <= threshold) return 0.0
       j += 1
     }
-    if (total > threshold) total - threshold else 0L
+    if (total > threshold) total - threshold else 0.0
   }
 
   /** discrete-median — majority consensus, rejecting anomalous outliers.
@@ -396,7 +418,7 @@ object OutputMergeTransformation {
     * buffer allocated once for the whole fold. Takes no chain top — the result
     * is one of its inputs, so closure comes free.
     */
-  private def discreteMedian(c: Array[Vector[Double]], n: Int, i: Int, buf: Array[Long]): Long = {
+  private def discreteMedian(c: Array[Vector[Double]], n: Int, i: Int, buf: Array[Double]): Double = {
     var j = 0
     while (j < n) { buf(j) = chainValue(c(j), i); j += 1 }
     select(buf, n, (n - 1) / 2)
@@ -408,11 +430,11 @@ object OutputMergeTransformation {
     * one step: small in every corpus machine measured, and below the threshold
     * an insertion sort beats quickselect's partitioning outright.
     */
-  private def select(buf: Array[Long], n: Int, rank: Int): Long =
+  private def select(buf: Array[Double], n: Int, rank: Int): Double =
     if (n <= InsertionSortMax) { insertionSort(buf, n); buf(rank) }
     else quickselect(buf, 0, n - 1, rank)
 
-  private def insertionSort(a: Array[Long], n: Int): Unit = {
+  private def insertionSort(a: Array[Double], n: Int): Unit = {
     var i = 1
     while (i < n) {
       val v = a(i)
@@ -429,7 +451,7 @@ object OutputMergeTransformation {
     * pivot-independent, but the *work* is not, and a runtime whose timing
     * depends on a seed is a runtime whose timing cannot be compared to another's.
     */
-  private def quickselect(a: Array[Long], loIn: Int, hiIn: Int, rank: Int): Long = {
+  private def quickselect(a: Array[Double], loIn: Int, hiIn: Int, rank: Int): Double = {
     var lo = loIn
     var hi = hiIn
     while (lo < hi) {

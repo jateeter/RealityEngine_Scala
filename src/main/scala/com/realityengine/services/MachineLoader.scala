@@ -14,7 +14,14 @@ import java.util.UUID
   * disjoint"): within one sequence an event id appears once, and every
   * nextEventIds entry names an event of its own sequence. Boot logs and skips
   * such a machine; the POST routes answer 422. */
-final class NotDisjoint(val machine: String, val events: List[String]) extends RuntimeException("CESs are not disjoint")
+class NotDisjoint(val machine: String, val events: List[String], val error: String = "CESs are not disjoint")
+    extends RuntimeException(error)
+
+/** SURFACE_SPEC "A machine's alphabets": an element {"value": -1} that also
+  * declares threshold or comparatorType, or -1 in an outputEvents vector.
+  * Refused exactly like a machine whose CESs are not disjoint. */
+final class DontCareMisuse(machine: String, events: List[String])
+    extends NotDisjoint(machine, events, "don't-care symbol misused")
 
 object MachineLoader {
   val MACHINE_JSON_VERSION = "1.0.0"
@@ -34,6 +41,26 @@ object MachineLoader {
     bad.toList.sortWith((a, b) => com.realityengine.engine.Kline.bytesLess(a, b))
   }
 
+
+  /** The ids of the events that misuse the don't-care symbol, sorted (byte order) and unique. */
+  def dontCareViolations(machine: io.circe.ACursor): List[String] = {
+    val bad = scala.collection.mutable.TreeSet.empty[String]
+    def isSymbol(j: Json): Boolean = j.asNumber.exists(_.toDouble == VectorElement.DontCareSymbol)
+    machine.downField("sequences").as[List[Json]].getOrElse(Nil).foreach { sj =>
+      sj.hcursor.downField("events").as[List[Json]].getOrElse(Nil).foreach { ej =>
+        val id = ej.hcursor.get[String]("id").getOrElse("")
+        ej.hcursor.downField("elements").as[List[Json]].getOrElse(Nil).foreach { el =>
+          el.asObject.foreach { o =>
+            if (o("value").exists(isSymbol) && (o.contains("threshold") || o.contains("comparatorType"))) bad += id
+          }
+        }
+        ej.hcursor.downField("outputEvents").as[List[Json]].getOrElse(Nil).foreach { oj =>
+          if (oj.hcursor.downField("vector").as[List[Json]].getOrElse(Nil).exists(isSymbol)) bad += id
+        }
+      }
+    }
+    bad.toList.sortWith((a, b) => com.realityengine.engine.Kline.bytesLess(a, b))
+  }
 
   def loadFromJson(jsonString: String, id: Option[String] = None): Machine = {
     val root = parse(jsonString).getOrElse(throw new RuntimeException("JSON parse error"))
@@ -64,6 +91,10 @@ object MachineLoader {
     cesDisjointViolations(m) match {
       case Nil => ()
       case bad => throw new NotDisjoint(m.get[String]("name").getOrElse("unnamed"), bad)
+    }
+    dontCareViolations(m) match {
+      case Nil => ()
+      case bad => throw new DontCareMisuse(m.get[String]("name").getOrElse("unnamed"), bad)
     }
 
     // Version belongs to the envelope, not to the machine. Required and

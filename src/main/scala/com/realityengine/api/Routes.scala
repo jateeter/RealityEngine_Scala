@@ -509,7 +509,7 @@ class Routes(
       }.failed.foreach { e =>
         e match {
           case nd: com.realityengine.services.NotDisjoint =>
-            println(s"  ✗ Refused $filename (${nd.machine}): CESs are not disjoint: ${nd.events.mkString(", ")}")
+            println(s"  ✗ Refused $filename (${nd.machine}): ${nd.error}: ${nd.events.mkString(", ")}")
           case _ => println(s"  ✗ Failed to load $filename: ${e.getMessage}")
         }
         failed += 1
@@ -567,7 +567,7 @@ class Routes(
     * leave its block held by a machine that no longer exists. */
   // SURFACE_SPEC "CESs are disjoint": nothing is interned.
   private def notDisjointJson(e: com.realityengine.services.NotDisjoint): Json = Json.obj(
-    "error" -> Json.fromString("CESs are not disjoint"), "machine" -> Json.fromString(e.machine),
+    "error" -> Json.fromString(e.error), "machine" -> Json.fromString(e.machine),
     "events" -> Json.arr(e.events.map(Json.fromString): _*))
 
   private def cloneRefused: Route =

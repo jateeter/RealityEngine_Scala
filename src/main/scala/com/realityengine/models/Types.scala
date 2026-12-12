@@ -47,7 +47,17 @@ case class VectorElement(
   value:          Double,
   comparatorType: Option[ComparatorType] = None,
   threshold:      Option[Double]         = None
-)
+) {
+  /** The don't-care symbol `{"value": -1}` (SURFACE_SPEC "A machine's
+    * alphabets", RealityEngine_CI#1029): not a letter of the input alphabet, it
+    * accepts every input cell before any comparator is chosen. */
+  def dontCare: Boolean = value == VectorElement.DontCareSymbol
+}
+
+object VectorElement {
+  /** The element value that stands for "any value". */
+  final val DontCareSymbol: Double = -1.0
+}
 
 // ── Vector state ──────────────────────────────────────────────────────────────
 
