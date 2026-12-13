@@ -26,6 +26,13 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   private var isRunning:         Boolean              = false
   private var config:            Option[SimulationConfig] = None
   private var cachedEdges:       List[Json]           = Nil
+  // The machine graph's edges are derived from the machine set and rebuilt on
+  // the first read after it changes, never per mutation. Rebuilding on every
+  // addMachine made loading n machines cost ~n^3/3 region-pair tests (every
+  // ordered pair, once per machine added): 55-60s of the full corpus's
+  // 1,552-machine boot was this loop, past start.sh's 45-attempt health window.
+  // Guarded by machinesLock, like the machine set it is derived from.
+  private var edgesStale:        Boolean              = true
   // Arbitration records for the most recent step. Observability is not optional:
   // the domain bus exists to make dynamic operation visible, and a resolution
   // nobody can see is indistinguishable from no resolution at all.
@@ -122,7 +129,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     unregisterComposeSubscriptions(machine.id)
     machines = machines + (machine.id -> machine)
     registerComposeSubscriptions(machine)
-    rebuildEdgeCache()
+    edgesStale = true
   }
 
   def removeMachine(machineId: String): Unit = {
@@ -137,7 +144,15 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   private def removeMachineFromRegistry(machineId: String): Unit = machinesLock.synchronized {
     unregisterComposeSubscriptions(machineId)
     machines = machines - machineId
-    rebuildEdgeCache()
+    edgesStale = true
+  }
+
+  /** The machine graph's edges for the machine set as it stands: rebuilt once
+    * after any change, from the same snapshot under the same lock, so the
+    * result is exactly what a per-mutation rebuild would have left cached. */
+  private def currentEdges: List[Json] = machinesLock.synchronized {
+    if (edgesStale) { rebuildEdgeCache(); edgesStale = false }
+    cachedEdges
   }
 
   private def rebuildEdgeCache(): Unit = {
@@ -549,7 +564,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
             unregisterComposeSubscriptions(id)
             machines = machines + (id -> n)  // the pointer swap
             registerComposeSubscriptions(n)
-            rebuildEdgeCache()
+            edgesStale = true
           }
           val (from, to) = (digestOf(live), digestOf(n))
           pendingRedeployed :+= Json.obj("machine" -> Json.fromString(n.name), "from" -> Json.fromString(from),
@@ -1128,7 +1143,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
 
     Json.obj(
       "nodes"                    -> Json.arr(nodes: _*),
-      "edges"                    -> Json.arr(cachedEdges: _*),
+      "edges"                    -> Json.arr(currentEdges: _*),
       "perceptualSpaceDimension" -> Json.fromInt(perceptualSpace.dimension)
     )
   }
