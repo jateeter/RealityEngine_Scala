@@ -119,11 +119,33 @@ object OutputMergeTransformation {
            binary: Boolean = false): Option[Vector[Double]] = {
     if (outputs.isEmpty) return None
     val name = normalise(Some(transformation))
-    // The binary read (docs/FOLD_PLACEMENT.md, "How a contribution is read"):
-    // 0 when x < 0.5, else 1, before any fold; NaN reads 0.
-    val read = if (binary) outputs.map(_.map(x => if (x >= 0.5) 1.0 else 0.0)) else outputs
-    if (ChainTransformations.contains(name)) foldChain(read, name, chainTop, if (binary) Array.empty[Double] else alphabet.toArray)
-    else foldBoolean(read, name)
+    if (binary) foldBinary(outputs, name, chainTop)
+    else if (ChainTransformations.contains(name)) foldChain(outputs, name, chainTop, alphabet.toArray)
+    else foldBoolean(outputs, name)
+  }
+
+  /** The don't-care symbol: a binary-read NaN (owner, 2026-12-14). */
+  val DontCare: Double = -1.0
+
+  /** The binary read (docs/FOLD_PLACEMENT.md, "How a contribution is read"):
+    * 0 when x < 0.5, else 1, before any fold; NaN reads the don't-care -1,
+    * which abstains. Each cell is folded over the contributions that do not
+    * abstain, and is -1 where every one abstains.
+    */
+  def binaryCell(x: Double): Double = if (x.isNaN) DontCare else if (x >= 0.5) 1.0 else 0.0
+
+  private def foldBinary(outputs: Seq[Vector[Double]], name: String, chainTop: Option[Int]): Option[Vector[Double]] = {
+    val cells = outputs.map(_.map(binaryCell))
+    val width = cells.map(_.length).max
+    val folded = (0 until width).map { i =>
+      val column = cells.map(v => if (i < v.length) v(i) else 0.0).filterNot(_ == DontCare).map(Vector(_))
+      if (column.isEmpty) Some(DontCare)
+      else {
+        val one = if (ChainTransformations.contains(name)) foldChain(column, name, chainTop, Array.empty[Double]) else foldBoolean(column, name)
+        one.map(_.head)
+      }
+    }
+    if (folded.forall(_.isDefined)) Some(folded.flatten.toVector) else None
   }
 
   // ── Boolean fold ───────────────────────────────────────────────────────────

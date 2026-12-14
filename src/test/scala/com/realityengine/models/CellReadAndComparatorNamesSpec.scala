@@ -20,7 +20,11 @@ class CellReadAndComparatorNamesSpec extends AnyFlatSpec with Matchers {
     bin(Seq(Vector(0.5, 0, 0, 0), Vector(0, 1, 0, 0)), "join") shouldBe Vector(1.0, 1, 0, 0)
     bin(Seq(Vector(0.3, 0.5, 0, 0)), "or") shouldBe Vector(0.0, 1, 0, 0)
     bin(Seq(Vector(0.5, 0.4), Vector(1, 1)), "and") shouldBe Vector(1.0, 0)
-    bin(Seq(Vector(Double.NaN, 2)), "join") shouldBe Vector(0.0, 1)
+    // NaN reads -1, the don't-care, and abstains (owner, 2026-12-14).
+    bin(Seq(Vector(Double.NaN, 2)), "join") shouldBe Vector(-1.0, 1)
+    bin(Seq(Vector(Double.NaN), Vector(1.0)), "and") shouldBe Vector(1.0)
+    bin(Seq(Vector(Double.NaN), Vector(0.0)), "or") shouldBe Vector(0.0)
+    bin(Seq(Vector(Double.NaN), Vector(Double.NaN)), "nor") shouldBe Vector(-1.0)
     OutputMergeTransformation.fold(Seq(Vector(2.0, 0)), "join", None, Seq(0.0, 2.0), binary = true).get shouldBe Vector(1.0, 0)
   }
 
