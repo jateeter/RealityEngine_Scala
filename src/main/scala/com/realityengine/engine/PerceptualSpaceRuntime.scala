@@ -405,8 +405,19 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
 
   // ── Runtime snapshots (RealityEngine_CI#287; SURFACE_SPEC "Routes") ──────────
   private val snapshotRetention = new Snapshot.Retention
-  /** historyLimit: how many steps the snapshot retention keeps. */
-  @volatile var snapshotLimit: Int = 250
+  /** historyLimit: how many steps the snapshot retention and the step history keep
+    * (SURFACE_SPEC "historyLimit converges on 250"). The step history was never
+    * trimmed, so under autopush it grew until the heap ran out (#222); C++ resizes
+    * its history to maxHistory the same way, 0 included. */
+  @volatile private var historyLimitValue: Int = 250
+  def snapshotLimit: Int = historyLimitValue
+  def snapshotLimit_=(limit: Int): Unit = stepLock.synchronized {
+    historyLimitValue = math.max(0, limit)
+    history = history.take(historyLimitValue)
+  }
+  /** Newest first, at most historyLimit entries. */
+  private def remember(result: SimulationStep): Unit =
+    history = (result :: history).take(historyLimitValue)
 
   def currentCorpusFingerprint: String = stepLock.synchronized { refreshCorpusFacts(); corpusFingerprint }
 
@@ -620,7 +631,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
 
     val result = runPhases(currentStep)
     currentStep += 1
-    history = result :: history
+    remember(result)
     // A live run ends on the step that finishes the walk -- the end of the
     // sequence or maxSteps (RealityEngine_CI#489; maxSteps was not checked here).
     if (isRunning && (currentStep >= cfg.inputSequence.length || cfg.maxSteps.exists(currentStep >= _))) stop()
@@ -635,7 +646,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     perceptualSpace.setPerceptualVector(vector)
     val result = runPhases(immediateStepCount, matchAlgorithmOverride)
     immediateStepCount += 1
-    history = result :: history
+    remember(result)
     result
   }
 
