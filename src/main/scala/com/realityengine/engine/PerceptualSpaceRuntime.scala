@@ -793,7 +793,8 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
         contributors.map(_._2.vector),
         machine.outputMergeTransformation,
         mapping.outputAlphabetTop,
-        machine.outputAlphabet)
+        machine.outputAlphabet,
+        binary = mapping.binaryRead)
 
       // The event bus fires for EVERY contributing sequence, exactly as before
       // (FOLD_PLACEMENT.md §5). It is driven from the contributor list rather

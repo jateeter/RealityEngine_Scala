@@ -82,7 +82,7 @@ class RealityEvent(
       // machine's matchAlgorithm and an override all do not apply. The graded
       // score is outside the match contract; it counts as a full match.
       val (elemMatched, elemScore): (Boolean, Double) = if (elem.dontCare) (true, 1.0) else effectiveType match {
-        case ComparatorType.Equals | ComparatorType.Exact =>
+        case ComparatorType.Equals =>
           val m = elem.value == inputValue
           (m, if (m) 1.0 else 0.0)
 
@@ -207,12 +207,12 @@ object RealityEvent {
       val ec = ej.hcursor
       VectorElement(
         value          = ec.get[Double]("value").getOrElse(0.0),
-        comparatorType = ec.get[String]("comparatorType").toOption.map(ComparatorType.fromString),
+        comparatorType = ec.get[String]("comparatorType").toOption.map(ComparatorType.fromDeclared),
         threshold      = ec.get[Double]("threshold").toOption
       )
     }
     val v = new RealityEvent(elements, isInitial, id)
-    v.matchAlgorithm  = c.get[String]("matchAlgorithm").toOption.map(ComparatorType.fromString).getOrElse(ComparatorType.GTE)
+    v.matchAlgorithm  = c.get[String]("matchAlgorithm").toOption.map(ComparatorType.fromDeclared).getOrElse(ComparatorType.GTE)
     v.state           = if (c.get[String]("state").toOption.contains("active")) VectorState.Active else VectorState.Inactive
     v._nextVectorIds  = c.downField("nextEventIds").as[List[String]].getOrElse(Nil)
     v._outputVectors  = c.downField("outputEvents").as[Vector[io.circe.Json]].getOrElse(Vector.empty).toList.map(parseOutputVector)

@@ -7,7 +7,6 @@ import io.circe.Json
 sealed trait ComparatorType
 object ComparatorType {
   case object Equals    extends ComparatorType
-  case object Exact     extends ComparatorType
   case object Threshold extends ComparatorType
   case object Pattern   extends ComparatorType
   case object Custom    extends ComparatorType
@@ -15,7 +14,6 @@ object ComparatorType {
 
   def fromString(s: String): ComparatorType = s.toLowerCase match {
     case "equals"    => Equals
-    case "exact"     => Exact
     case "threshold" => Threshold
     case "pattern"   => Pattern
     case "custom"    => Custom
@@ -23,9 +21,42 @@ object ComparatorType {
     case other       => throw new IllegalArgumentException(s"Unknown comparator type: $other")
   }
 
+  /** A comparator name read when a machine is interned (SURFACE_SPEC 1.6.0,
+    * "The comparator names, and what a load does with any other"): the five
+    * names as `fromString` reads them, any other as GTE. It never throws; the
+    * load warns instead (`warnings`).
+    */
+  def fromDeclared(s: String): ComparatorType = s.toLowerCase match {
+    case "equals" | "threshold" | "pattern" | "custom" | "gte" => fromString(s)
+    case _                                                     => GTE
+  }
+
+  /** The load's comparator warnings for a machine object: one line per
+    * distinct (field, name) that is not one of the four implemented
+    * comparators, matchAlgorithm first, then comparatorType names sorted.
+    */
+  def warnings(machineName: String, machine: io.circe.ACursor): List[String] = {
+    def reason(name: String): Option[String] = name.toLowerCase match {
+      case "gte" | "equals" | "threshold" | "pattern" => None
+      case "custom"                                   => Some("is not implemented; matched as equals")
+      case _                                          => Some("is unknown; matched as gte")
+    }
+    def quoted(s: String) = io.circe.Json.fromString(s).noSpaces
+    val algo = machine.get[String]("matchAlgorithm").toOption.toList.flatMap { n =>
+      reason(n).map(r => s"comparator warning: machine $machineName: matchAlgorithm ${quoted(n)} $r")
+    }
+    val names = for {
+      seq <- machine.downField("sequences").as[Vector[io.circe.Json]].getOrElse(Vector.empty)
+      ev  <- seq.hcursor.downField("events").as[Vector[io.circe.Json]].getOrElse(Vector.empty)
+      el  <- ev.hcursor.downField("elements").as[Vector[io.circe.Json]].getOrElse(Vector.empty)
+      n   <- el.hcursor.get[String]("comparatorType").toOption
+      if reason(n).nonEmpty
+    } yield n
+    algo ++ names.distinct.sorted.toList.map(n => s"comparator warning: machine $machineName: comparatorType ${quoted(n)} ${reason(n).get}")
+  }
+
   def serialize(t: ComparatorType): String = t match {
     case Equals    => "equals"
-    case Exact     => "exact"
     case Threshold => "threshold"
     case Pattern   => "pattern"
     case Custom    => "custom"
@@ -99,7 +130,29 @@ case class RegionMapping(offset: Int, length: Int)
   * transformation is one of the Łukasiewicz pair, which is undefined without it.
   */
 case class PerceptualMapping(input: RegionMapping, output: RegionMapping, bitsPerElement: Int = 8,
-                             outputAlphabetTop: Option[Int] = None)
+                             outputAlphabetTop: Option[Int] = None,
+                             outputCellRead: Option[String] = None) {
+  /** The binary read is declared (RealityEngine_CI docs/FOLD_PLACEMENT.md,
+    * "How a contribution is read"): every contribution reads 0 when below 0.5,
+    * else 1, before any fold. `outputCellRead` is held only when declared, so
+    * a view reports it only then.
+    */
+  def binaryRead: Boolean = outputCellRead.contains(PerceptualMapping.Binary)
+}
+
+object PerceptualMapping {
+  val Alphabet = "alphabet"
+  val Binary   = "binary"
+
+  /** `perceptualMapping.outputCellRead`, as declared: None when absent. A name
+    * other than alphabet or binary is a load-time rejection.
+    */
+  def cellRead(mc: io.circe.ACursor, machineName: String): Option[String] =
+    mc.downField("outputCellRead").focus.map { j =>
+      j.asString.filter(s => s == Alphabet || s == Binary).getOrElse(
+        throw new IllegalArgumentException(s"$machineName: outputCellRead ${j.noSpaces} is not alphabet or binary"))
+    }
+}
 
 // ── Sequence result ───────────────────────────────────────────────────────────
 
