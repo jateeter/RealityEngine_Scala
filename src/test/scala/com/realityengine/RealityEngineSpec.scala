@@ -51,13 +51,11 @@ class RealityEngineSpec extends AnyFlatSpec with Matchers {
     vector.match_(Vector(0.6)).matched shouldBe false
   }
 
-  it should "match with Exact comparator" in {
-    ComparatorType.fromString("exact") shouldBe ComparatorType.Exact
-    ComparatorType.serialize(ComparatorType.Exact) shouldBe "exact"
-    val vector = new RealityEvent(Vector(VectorElement(value = 0.5)), isInitial = true)
-    vector.matchAlgorithm = ComparatorType.Exact
-    vector.match_(Vector(0.5)).matched shouldBe true
-    vector.match_(Vector(0.6)).matched shouldBe false
+  // SURFACE_SPEC 1.6.0 "The comparator names": exact is not one of them. A
+  // request naming it is refused; a load reads it as gte and warns.
+  it should "not read exact as a comparator name" in {
+    an[IllegalArgumentException] should be thrownBy ComparatorType.fromString("exact")
+    ComparatorType.fromDeclared("exact") shouldBe ComparatorType.GTE
   }
 
   it should "match with Threshold comparator within tolerance" in {

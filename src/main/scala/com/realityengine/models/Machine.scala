@@ -230,7 +230,8 @@ class Machine(
         val values = seqOutputsBuffer.toSeq.sortBy(_._1).flatMap(_._2).map(_.vector)
         if (values.isEmpty) None
         else OutputMergeTransformation.fold(
-          values, outputMergeTransformation, perceptualMapping.flatMap(_.outputAlphabetTop), outputAlphabet)
+          values, outputMergeTransformation, perceptualMapping.flatMap(_.outputAlphabetTop), outputAlphabet,
+          binary = perceptualMapping.exists(_.binaryRead))
       }
 
     MachineTransitionResult(
@@ -282,7 +283,8 @@ class Machine(
         // Field-by-field reconstruction, so anything added to PerceptualMapping
         // has to be added here too or a clone silently loses it — a clone that
         // folds differently from its origin is the hardest kind of drift to see.
-        outputAlphabetTop = m.outputAlphabetTop
+        outputAlphabetTop = m.outputAlphabetTop,
+        outputCellRead    = m.outputCellRead
       )
     )
     val c = new Machine(name, description, metadata, arbiter.getRule, clonedMapping, id)
@@ -319,7 +321,8 @@ class Machine(
         // Field-by-field reconstruction, so anything added to PerceptualMapping
         // has to be added here too or a clone silently loses it — a clone that
         // folds differently from its origin is the hardest kind of drift to see.
-        outputAlphabetTop = m.outputAlphabetTop
+        outputAlphabetTop = m.outputAlphabetTop,
+        outputCellRead    = m.outputCellRead
       )
     )
     val c = new Machine(name, description, metadata, arbiter.getRule, clonedMapping, id)
@@ -401,6 +404,7 @@ object Machine {
     */
   def chainTopJson(m: PerceptualMapping): Json =
     m.outputAlphabetTop.fold(Json.obj())(k => Json.obj("outputAlphabetTop" -> Json.fromInt(k)))
+      .deepMerge(m.outputCellRead.fold(Json.obj())(r => Json.obj("outputCellRead" -> Json.fromString(r))))
 
   /** Canonical ordering for machine collections, shared by every runtime.
     *
@@ -443,14 +447,15 @@ object Machine {
             .filter(Set(1, 2, 4, 8).contains)
             .getOrElse(8)
           val top = mc.get[Int]("outputAlphabetTop").toOption.filter(_ >= 1)
-          PerceptualMapping(RegionMapping(iOff, iLen), RegionMapping(oOff, oLen), bpe, top)
+          PerceptualMapping(RegionMapping(iOff, iLen), RegionMapping(oOff, oLen), bpe, top,
+            PerceptualMapping.cellRead(mc, name))
         }
       }
     }
 
     val arbiterRule = arbiterStr.map(ArbiterRule.fromString).getOrElse(ArbiterRule.PASSTHROUGH)
     val machine = new Machine(name, description, metadata, arbiterRule, mapping, id)
-    machine.matchAlgorithm = algoStr.map(ComparatorType.fromString).getOrElse(ComparatorType.GTE)
+    machine.matchAlgorithm = algoStr.map(ComparatorType.fromDeclared).getOrElse(ComparatorType.GTE)
 
     c.downField("sequences").as[Vector[Json]].getOrElse(Vector.empty).foreach { sj =>
       machine.addSequence(CriticalEventSequence.fromJson(sj))

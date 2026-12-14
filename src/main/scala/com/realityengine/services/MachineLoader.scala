@@ -121,7 +121,8 @@ object MachineLoader {
     val arbiterStr   = m.get[String]("arbiterRule").getOrElse("PASSTHROUGH")
     val arbiterRule  = parseArbiterRule(arbiterStr)
     val algoStr      = m.get[String]("matchAlgorithm").toOption
-    val matchAlgo    = algoStr.map(ComparatorType.fromString).getOrElse(ComparatorType.GTE)
+    val matchAlgo    = algoStr.map(ComparatorType.fromDeclared).getOrElse(ComparatorType.GTE)
+    ComparatorType.warnings(name, m).foreach(w => System.err.println(w))
 
     val mapping = m.downField("perceptualMapping").as[Json].toOption.flatMap { mj =>
       if (mj.isNull) None
@@ -140,7 +141,8 @@ object MachineLoader {
           // not a chain; the fold applies the same filter, so a malformed
           // declaration reads as undeclared in both places rather than in one.
           val top = mc.get[Int]("outputAlphabetTop").toOption.filter(_ >= 1)
-          PerceptualMapping(RegionMapping(iOff, iLen), RegionMapping(oOff, oLen), bpe, top)
+          PerceptualMapping(RegionMapping(iOff, iLen), RegionMapping(oOff, oLen), bpe, top,
+            PerceptualMapping.cellRead(mc, name))
         }
       }
     }
@@ -222,7 +224,7 @@ object MachineLoader {
         val ec = ej.hcursor
         VectorElement(
           value          = ec.get[Double]("value").getOrElse(0.0),
-          comparatorType = ec.get[String]("comparatorType").toOption.map(ComparatorType.fromString),
+          comparatorType = ec.get[String]("comparatorType").toOption.map(ComparatorType.fromDeclared),
           threshold      = ec.get[Double]("threshold").toOption
         )
       }

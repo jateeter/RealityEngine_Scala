@@ -115,11 +115,15 @@ object OutputMergeTransformation {
   def fold(outputs: Seq[Vector[Double]],
            transformation: String,
            chainTop: Option[Int] = None,
-           alphabet: Seq[Double] = Nil): Option[Vector[Double]] = {
+           alphabet: Seq[Double] = Nil,
+           binary: Boolean = false): Option[Vector[Double]] = {
     if (outputs.isEmpty) return None
     val name = normalise(Some(transformation))
-    if (ChainTransformations.contains(name)) foldChain(outputs, name, chainTop, alphabet.toArray)
-    else foldBoolean(outputs, name)
+    // The binary read (docs/FOLD_PLACEMENT.md, "How a contribution is read"):
+    // 0 when x < 0.5, else 1, before any fold; NaN reads 0.
+    val read = if (binary) outputs.map(_.map(x => if (x >= 0.5) 1.0 else 0.0)) else outputs
+    if (ChainTransformations.contains(name)) foldChain(read, name, chainTop, if (binary) Array.empty[Double] else alphabet.toArray)
+    else foldBoolean(read, name)
   }
 
   // ── Boolean fold ───────────────────────────────────────────────────────────

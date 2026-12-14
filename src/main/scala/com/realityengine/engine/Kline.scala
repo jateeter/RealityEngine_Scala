@@ -128,11 +128,11 @@ object Kline {
     val elem = event.elements.lift(idx)
     val t = elem.flatMap(_.comparatorType).getOrElse(event.matchAlgorithm)
     val name = t match {
-      case ComparatorType.Custom | ComparatorType.Exact => "equals"
+      case ComparatorType.Custom => "equals"
       case other => ComparatorType.serialize(other)
     }
     val threshold: Json = t match {
-      case ComparatorType.Equals | ComparatorType.Exact | ComparatorType.Custom => Json.Null
+      case ComparatorType.Equals | ComparatorType.Custom => Json.Null
       case ComparatorType.Threshold => Json.fromDoubleOrNull(elem.flatMap(_.threshold).getOrElse(0.1))
       case _ => Json.fromDoubleOrNull(elem.flatMap(_.threshold).getOrElse(0.5))
     }
