@@ -130,7 +130,8 @@ object OutputMergeTransformation {
   /** The binary read (docs/FOLD_PLACEMENT.md, "How a contribution is read"):
     * 0 when x < 0.5, else 1, before any fold; NaN reads the don't-care -1,
     * which abstains. Each cell is folded over the contributions that do not
-    * abstain, and is -1 where every one abstains.
+    * abstain, and is 0 where every one abstains: -1 is a reading, never a
+    * value, since it is in no output alphabet.
     */
   def binaryCell(x: Double): Double = if (x.isNaN) DontCare else if (x >= 0.5) 1.0 else 0.0
 
@@ -139,7 +140,7 @@ object OutputMergeTransformation {
     val width = cells.map(_.length).max
     val folded = (0 until width).map { i =>
       val column = cells.map(v => if (i < v.length) v(i) else 0.0).filterNot(_ == DontCare).map(Vector(_))
-      if (column.isEmpty) Some(DontCare)
+      if (column.isEmpty) Some(0.0)
       else {
         val one = if (ChainTransformations.contains(name)) foldChain(column, name, chainTop, Array.empty[Double]) else foldBoolean(column, name)
         one.map(_.head)
