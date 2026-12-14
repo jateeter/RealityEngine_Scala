@@ -34,6 +34,19 @@ object LaneTls {
   val GroupsPq: String         = "X25519MLKEM768,x25519,secp384r1"
   val GroupsFallback: String   = "x25519,secp384r1"
 
+  /** The TLS 1.3 signature schemes offered, in preference order, by IANA name:
+    * the localAssetStorageStack lifecycle library entry
+    * transport-profile/signature-algorithms (its iana list), which
+    * RealityEngine_CI config/transport-profile.json pins by hash and
+    * scripts/check-transport-signatures.py holds this constant to. Set on every
+    * engine and socket, server and client, in place of the JDK default. */
+  val SignatureSchemes: String =
+    "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:ed25519:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512"
+  private val signatureSchemes: Array[String] = SignatureSchemes.split(':')
+
+  /** The profile's signature schemes on these parameters. */
+  def withProfileSchemes(p: SSLParameters): SSLParameters = { p.setSignatureSchemes(signatureSchemes); p }
+
   private def env(name: String): Option[String] = sys.env.get(name).map(_.trim).filter(_.nonEmpty)
 
   /** RE_TLS_CERT set: this service serves TLS. */
@@ -153,6 +166,7 @@ object LaneTls {
     e.setEnabledProtocols(Protocols)
     e.setEnabledCipherSuites(Suites)
     if (requireAtHandshake) e.setNeedClientAuth(true) else e.setWantClientAuth(true)
+    e.setSSLParameters(withProfileSchemes(e.getSSLParameters))
     e
   }
 
@@ -213,7 +227,8 @@ object LaneTls {
     case _ => ()
   }
 
-  /** TLS 1.3 and the profile's suites on every socket a factory creates. */
+  /** TLS 1.3, the profile's suites and its signature schemes on every socket a
+    * factory creates. */
   final class ProfileSocketFactory(inner: SSLSocketFactory) extends SSLSocketFactory {
     private def pin(s: Socket): Socket = {
       s match {
@@ -222,7 +237,7 @@ object LaneTls {
           ssl.setEnabledCipherSuites(Suites)
           val p = ssl.getSSLParameters
           p.setEndpointIdentificationAlgorithm("HTTPS")
-          ssl.setSSLParameters(p)
+          ssl.setSSLParameters(withProfileSchemes(p))
         case _ => ()
       }
       s

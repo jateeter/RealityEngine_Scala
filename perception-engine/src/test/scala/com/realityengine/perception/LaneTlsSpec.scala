@@ -134,7 +134,26 @@ class LaneTlsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
     answered(sClient(rePort, "/health", s"-cert ${f("rogue.chain")} -key ${f("rogue.key")}"), 200) shouldBe false
     answered(sClient(rePort, "/health", s"-cert ${f("revoked.chain")} -key ${f("revoked.key")}"), 200) shouldBe false
   }
-  it should "negotiate a suite from the profile" in {
+  it should "request the profile's signature schemes, in order" in {
+    // JSSE leaves rsa_pkcs1_* out of a TLS 1.3 handshake list (RFC 8446
+    // 4.2.3: PKCS#1 v1.5 signs certificates, never a CertificateVerify); the
+    // rest is the profile, in its order. openssl@3 may print legacy names.
+    val legacy = Map("ECDSA+SHA256" -> "ecdsa_secp256r1_sha256", "ECDSA+SHA384" -> "ecdsa_secp384r1_sha384",
+      "ECDSA+SHA512" -> "ecdsa_secp521r1_sha512", "RSA-PSS+SHA256" -> "rsa_pss_rsae_sha256",
+      "RSA-PSS+SHA384" -> "rsa_pss_rsae_sha384", "RSA-PSS+SHA512" -> "rsa_pss_rsae_sha512",
+      "RSA+SHA256" -> "rsa_pkcs1_sha256", "RSA+SHA384" -> "rsa_pkcs1_sha384", "RSA+SHA512" -> "rsa_pkcs1_sha512")
+    val out = sh(s"echo | perl -e 'alarm shift; exec @ARGV' 5 $openssl s_client -tls1_3 -connect 127.0.0.1:$rePort " +
+      s"-servername localhost -CAfile ${f("ca.crt")} $own")._2
+    val requested = out.linesIterator.find(_.startsWith("Requested Signature Algorithms:"))
+      .map(_.stripPrefix("Requested Signature Algorithms:").trim.split(':').map(n => legacy.getOrElse(n, n)).toSeq)
+    requested shouldBe Some(LaneTls.SignatureSchemes.split(':').filterNot(_.startsWith("rsa_pkcs1_")).toSeq)
+  }
+  "the client" should "offer the profile's signature schemes" in {
+    val s = LaneTls.internalSocketFactory(f("ca.crt"), Some(f("ca.crl")), Some(settings)).createSocket()
+      .asInstanceOf[javax.net.ssl.SSLSocket]
+    try s.getSSLParameters.getSignatureSchemes.mkString(":") shouldBe LaneTls.SignatureSchemes finally s.close()
+  }
+  "an RE-like port" should "negotiate a suite from the profile" in {
     val brief = sClient(rePort, "/health", s"$own -brief")
     (brief.contains("TLS_AES_256_GCM_SHA384") || brief.contains("TLS_CHACHA20_POLY1305_SHA256")) shouldBe true
   }
