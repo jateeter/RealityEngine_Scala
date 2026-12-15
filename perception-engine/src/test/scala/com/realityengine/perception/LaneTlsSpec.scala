@@ -148,6 +148,51 @@ class LaneTlsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
       .map(_.stripPrefix("Requested Signature Algorithms:").trim.split(':').map(n => legacy.getOrElse(n, n)).toSeq)
     requested shouldBe Some(LaneTls.SignatureSchemes.split(':').filterNot(_.startsWith("rsa_pkcs1_")).toSeq)
   }
+  // signature_algorithms_cert (RealityEngine_Scala#272). JSSE has no setter
+  // of its own for it: it takes the list from setSignatureSchemes, the whole
+  // profile in order, rsa_pkcs1_* included (they may sign a certificate). The
+  // list is read off the wire from openssl -trace, which prints it as bytes.
+  private val schemeCodes = Map(
+    0x0403 -> "ecdsa_secp256r1_sha256", 0x0503 -> "ecdsa_secp384r1_sha384", 0x0603 -> "ecdsa_secp521r1_sha512",
+    0x0807 -> "ed25519", 0x0804 -> "rsa_pss_rsae_sha256", 0x0805 -> "rsa_pss_rsae_sha384",
+    0x0806 -> "rsa_pss_rsae_sha512", 0x0401 -> "rsa_pkcs1_sha256", 0x0501 -> "rsa_pkcs1_sha384",
+    0x0601 -> "rsa_pkcs1_sha512")
+  /** The signature_algorithms_cert list in the first `message` of an openssl -trace. */
+  private def certSchemes(trace: String, message: String): Option[Seq[String]] = {
+    val lines = trace.linesIterator.toVector
+    val from = lines.indexWhere(_.trim.startsWith(message + ","))
+    val ext = lines.indexWhere(_.contains("extension_type=signature_algorithms_cert(50)"), from max 0)
+    if (from < 0 || ext < 0) None
+    else {
+      val hex = """^\s+[0-9a-f]{4} - (.*)$""".r
+      val bytes = lines.drop(ext + 1).takeWhile(l => hex.findFirstIn(l).isDefined).flatMap { l =>
+        val hex(rest) = l: @unchecked
+        rest.take(48).replace('-', ' ').split("\\s+").filter(_.matches("[0-9a-f]{2}")).map(Integer.parseInt(_, 16))
+      }
+      val n = (bytes(0) << 8) | bytes(1)
+      Some(bytes.slice(2, 2 + n).grouped(2).map(b => schemeCodes.getOrElse((b(0) << 8) | b(1), f"0x${b(0)}%02x${b(1)}%02x")).toSeq)
+    }
+  }
+  it should "bound the certificates it accepts to the whole profile (signature_algorithms_cert)" in {
+    val out = sh(s"echo | perl -e 'alarm shift; exec @ARGV' 5 $openssl s_client -tls1_3 -trace -connect 127.0.0.1:$rePort " +
+      s"-servername localhost -CAfile ${f("ca.crt")} $own")._2
+    certSchemes(out, "CertificateRequest") shouldBe Some(LaneTls.SignatureSchemes.split(':').toSeq)
+  }
+  "the client" should "bound the certificates it accepts to the whole profile (signature_algorithms_cert)" in {
+    val port = freePort()
+    val log = dir.resolve("s_server.trace").toString
+    val srv = Seq("/bin/sh", "-c", s"perl -e 'alarm shift; exec @ARGV' 10 $openssl s_server -tls1_3 -trace " +
+      s"-accept 127.0.0.1:$port -cert ${f("scala-1.chain")} -key ${f("scala-1.key")} -CAfile ${f("ca.crt")} " +
+      s"-Verify 1 -www > $log 2>&1").run()
+    try {
+      val deadline = System.nanoTime() + 5e9.toLong
+      def up = scala.util.Try(new java.net.Socket("127.0.0.1", port).close()).isSuccess
+      while (!up && System.nanoTime() < deadline) Thread.sleep(100)
+      scala.util.Try(clientGet(s"https://127.0.0.1:$port/"))
+    } finally srv.destroy()
+    certSchemes(Files.readString(java.nio.file.Paths.get(log)), "ClientHello") shouldBe
+      Some(LaneTls.SignatureSchemes.split(':').toSeq)
+  }
   "the client" should "offer the profile's signature schemes" in {
     val s = LaneTls.internalSocketFactory(f("ca.crt"), Some(f("ca.crl")), Some(settings)).createSocket()
       .asInstanceOf[javax.net.ssl.SSLSocket]
@@ -179,4 +224,5 @@ class LaneTlsSpec extends AnyFlatSpec with Matchers with BeforeAndAfterAll {
   it should "still refuse a presented untrusted certificate" in {
     answered(sClient(pePort, "/api/integrations/healthkit/status", s"-cert ${f("rogue.chain")} -key ${f("rogue.key")}"), 200) shouldBe false
   }
+
 }
