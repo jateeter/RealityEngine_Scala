@@ -47,6 +47,146 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   private var eventBusSubscriptions: Map[String, List[ComposeSubscription]] = Map.empty
   private var latchedEventBits:      Set[Int]                               = Set.empty
 
+  // Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md
+  // GET|PUT /api/engine/failsafe, POST /api/engine/failsafe/activate|release).
+  private var failSafeVector:          Map[Int, Double] = Map.empty
+  private var failSafeTriggerCells:    Vector[Int]      = Vector.empty
+  private var failSafeActive:          Boolean          = false
+  private var failSafeReason:          Option[String]   = None
+  private var failSafeActivatedAtStep: Option[Int]      = None
+
+  private def failSafeConfigured: Boolean = failSafeVector.nonEmpty
+  private def failSafeMaxCell: Int =
+    if (failSafeVector.isEmpty) 0 else failSafeVector.keys.max + 1
+
+  private def resetFailSafeActive(): Unit = {
+    failSafeActive = false
+    failSafeReason = None
+    failSafeActivatedAtStep = None
+  }
+
+  private def failSafeJsonLocked(): Json = {
+    val vecFields = failSafeVector.toSeq.sortBy(_._1).map { case (c, v) =>
+      c.toString -> Json.fromDoubleOrNull(v)
+    }
+    val configured = failSafeConfigured
+    Json.obj(
+      "configured"                   -> Json.fromBoolean(configured),
+      "active"                       -> Json.fromBoolean(failSafeActive),
+      "reason"                       -> (if (failSafeActive) failSafeReason.fold(Json.Null)(Json.fromString) else Json.Null),
+      "triggerCells"                 -> Json.fromValues(failSafeTriggerCells.map(Json.fromInt)),
+      "failSafeVector"               -> Json.obj(vecFields: _*),
+      "activatedAtStep"              -> (if (failSafeActive) failSafeActivatedAtStep.fold(Json.Null)(Json.fromInt) else Json.Null),
+      "engineFailSafeVectorAsserted" -> Json.fromBoolean(failSafeActive && configured)
+    )
+  }
+
+  def getFailSafeJson(): Json = stepLock.synchronized { failSafeJsonLocked() }
+
+  def setFailSafe(body: Json): Either[(Int, String), Json] = {
+    val obj = body.asObject match {
+      case Some(o) => o
+      case None    => return Left(400 -> "JSON object required")
+    }
+    val vecObj = obj("failSafeVector").flatMap(_.asObject) match {
+      case Some(v) => v
+      case None    => return Left(400 -> "failSafeVector object is required")
+    }
+    val parsedVec = scala.collection.mutable.Map.empty[Int, Double]
+    for ((k, v) <- vecObj.toIterable) {
+      if (k.isEmpty || !k.forall(ch => ch >= '0' && ch <= '9')) {
+        return Left(400 -> s"invalid cell index $k")
+      }
+      val cell = try {
+        val n = k.toLong
+        if (n < 0 || n > Int.MaxValue) return Left(400 -> s"invalid cell index $k")
+        n.toInt
+      } catch {
+        case _: NumberFormatException => return Left(400 -> s"invalid cell index $k")
+      }
+      val num = v.asNumber.map(_.toDouble) match {
+        case Some(d) if !d.isNaN && !d.isInfinite => d
+        case _ => return Left(400 -> s"failSafeVector[$k] must be a finite number")
+      }
+      parsedVec(cell) = num
+    }
+    val triggerSet = scala.collection.mutable.SortedSet.empty[Int]
+    obj("triggerCells").foreach { rawTrig =>
+      if (!rawTrig.isNull) {
+        val arr = rawTrig.asArray match {
+          case Some(a) => a
+          case None    => return Left(400 -> "triggerCells must be an array of non-negative integers")
+        }
+        for (item <- arr) {
+          val okInt = item.asNumber.flatMap(_.toLong).filter(n => n >= 0 && n <= Int.MaxValue) match {
+            case Some(n) => n.toInt
+            case None    => return Left(400 -> "triggerCells entries must be non-negative integers")
+          }
+          triggerSet += okInt
+        }
+      }
+    }
+    stepLock.synchronized {
+      failSafeVector = parsedVec.toMap
+      failSafeTriggerCells = triggerSet.toVector
+      if (!failSafeConfigured) {
+        resetFailSafeActive()
+      } else {
+        val need = failSafeMaxCell
+        if (need > perceptualSpace.getPerceptualVector.length) {
+          perceptualSpace.growTo(need)
+        }
+      }
+      Right(failSafeJsonLocked())
+    }
+  }
+
+  def activateFailSafe(reasonOpt: Option[String]): Either[(Int, String), Json] = stepLock.synchronized {
+    if (!failSafeConfigured) {
+      Left(409 -> "failSafeVector is not configured")
+    } else {
+      failSafeActive = true
+      failSafeReason = Some(reasonOpt.filter(_.nonEmpty).getOrElse("manual"))
+      failSafeActivatedAtStep = Some(immediateStepCount)
+      val need = failSafeMaxCell
+      if (need > perceptualSpace.getPerceptualVector.length) {
+        perceptualSpace.growTo(need)
+      }
+      failSafeVector.toSeq.sortBy(_._1).foreach { case (c, v) =>
+        perceptualSpace.updateRegion(c, Vector(v))
+      }
+      Right(failSafeJsonLocked())
+    }
+  }
+
+  def releaseFailSafe(): Json = stepLock.synchronized {
+    resetFailSafeActive()
+    failSafeJsonLocked()
+  }
+
+  private def applyFailSafeOnCommit(stepNum: Int, cells: List[TrajectoryCell]): List[TrajectoryCell] = {
+    if (!failSafeConfigured) return cells
+    val osreMap = scala.collection.mutable.Map.empty[Int, Double]
+    cells.foreach(c => osreMap(c.index) = c.value)
+    if (!failSafeActive && failSafeTriggerCells.nonEmpty) {
+      failSafeTriggerCells.find(tc => osreMap.getOrElse(tc, 0.0) > 0.0).foreach { tc =>
+        failSafeActive = true
+        failSafeReason = Some(s"trigger-cell:$tc")
+        failSafeActivatedAtStep = Some(stepNum)
+      }
+    }
+    if (!failSafeActive) return cells
+    val need = failSafeMaxCell
+    if (need > perceptualSpace.getPerceptualVector.length) {
+      perceptualSpace.growTo(need)
+    }
+    failSafeVector.toSeq.sortBy(_._1).foreach { case (c, v) =>
+      perceptualSpace.updateRegion(c, Vector(v))
+      if (v != 0.0) osreMap(c) = v else osreMap.remove(c)
+    }
+    osreMap.collect { case (c, v) if v != 0.0 => TrajectoryCell(c, v) }.toList.sortBy(_.index)
+  }
+
   private def composeKey(machineId: String, seqId: String): String = s"$machineId|$seqId"
 
   def eventBusSubscriptionCount: Int = eventBusSubscriptions.values.map(_.size).sum
@@ -613,6 +753,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     // trajectory histories are compared by it (RealityEngine_CI#148).
     immediateStepCount = 0
     latchedEventBits = Set.empty
+    resetFailSafeActive()
     machines.values.foreach(_.reset())
   }
 
@@ -996,8 +1137,9 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       if (value != 0.0) osreCells += TrajectoryCell(cell, value)
       rec.foreach(records += _)
     })
+    val finalOsreCells = applyFailSafeOnCommit(stepNum, osreCells.toList.sortBy(_.index))
     val osre = TrajectoryEntry(stepNum, perceptualSpace.getPerceptualVector.length,
-                               osreCells.toList.sortBy(_.index))
+                               finalOsreCells)
     tickStepPhase(2)                                    // B3: OSRE resolved
     lastArbitration = records.toList
     val eventBusWrites = applyEventBus(firedSequences.toSeq)
