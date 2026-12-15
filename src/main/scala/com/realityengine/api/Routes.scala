@@ -1869,6 +1869,64 @@ class Routes(
                 }
               }
             } },
+            // Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md).
+            pathPrefix("failsafe") {
+              concat(
+                pathEndOrSingleSlash {
+                  concat(
+                    get {
+                      complete(spaceRuntime.getFailSafeJson())
+                    },
+                    put {
+                      extractStrictEntity(3.seconds) { strict =>
+                        val raw = strict.data.utf8String
+                        io.circe.parser.parse(raw) match {
+                          case Left(_) =>
+                            complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("Invalid JSON body")))
+                          case Right(body) =>
+                            spaceRuntime.setFailSafe(body) match {
+                              case Right(out)         => complete(out)
+                              case Left((409, msg))   => complete(StatusCodes.Conflict -> Json.obj("error" -> Json.fromString(msg)))
+                              case Left((_, msg))     => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString(msg)))
+                            }
+                        }
+                      }
+                    }
+                  )
+                },
+                path("activate") {
+                  post {
+                    extractStrictEntity(3.seconds) { strict =>
+                      val raw = strict.data.utf8String.trim
+                      if (raw.isEmpty) {
+                        spaceRuntime.activateFailSafe(None) match {
+                          case Right(out)       => complete(out)
+                          case Left((409, msg)) => complete(StatusCodes.Conflict -> Json.obj("error" -> Json.fromString(msg)))
+                          case Left((_, msg))   => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString(msg)))
+                        }
+                      } else {
+                        io.circe.parser.parse(raw) match {
+                          case Left(_) =>
+                            complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString("Invalid JSON body")))
+                          case Right(body) =>
+                            val reason = body.hcursor.get[String]("reason").toOption
+                            spaceRuntime.activateFailSafe(reason) match {
+                              case Right(out)       => complete(out)
+                              case Left((409, msg)) => complete(StatusCodes.Conflict -> Json.obj("error" -> Json.fromString(msg)))
+                              case Left((_, msg))   => complete(StatusCodes.BadRequest -> Json.obj("error" -> Json.fromString(msg)))
+                            }
+                        }
+                      }
+                    }
+                  }
+                },
+                path("release") {
+                  post {
+                    complete(spaceRuntime.releaseFailSafe())
+                  }
+                }
+              )
+            },
             path("stats") { get { complete(Json.obj("stats" -> engine.getStats)) } },
             path("active") { get {
               // Sequences order by (name, id), matching C++'s all_sequences().
