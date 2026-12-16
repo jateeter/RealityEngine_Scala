@@ -679,6 +679,24 @@ import com.realityengine.generated.facilitiesmaintenance.{MachineSpec => Facilit
 import com.realityengine.generated.facilitiesmaintenanceresponseinterconnect.{MachineSpec => FacilitiesMaintenanceResponseInterconnectSpec}
 import com.realityengine.generated.falldetection.{MachineSpec => FallDetectionSpec}
 import com.realityengine.generated.fallsensormotionpreaggregator.{MachineSpec => FallSensorMotionPreaggregatorSpec}
+import com.realityengine.generated.gov00_governance_verdict_aggregator.{MachineSpec => GOV00GovernanceVerdictAggregatorSpec}
+import com.realityengine.generated.gov01_impact_dossier_lifecycle.{MachineSpec => GOV01ImpactDossierLifecycleSpec}
+import com.realityengine.generated.gov02_task_sufficiency_gate.{MachineSpec => GOV02TaskSufficiencyGateSpec}
+import com.realityengine.generated.gov03_socio_technical_bias_audit.{MachineSpec => GOV03SocioTechnicalBiasAuditSpec}
+import com.realityengine.generated.gov04_rule_epoch_promotion.{MachineSpec => GOV04RuleEpochPromotionSpec}
+import com.realityengine.generated.gov05_aibom_provenance_pin.{MachineSpec => GOV05AibomProvenancePinSpec}
+import com.realityengine.generated.gov06_quorum_consensus_monitor.{MachineSpec => GOV06QuorumConsensusMonitorSpec}
+import com.realityengine.generated.gov07_exposure_budget_watchdog.{MachineSpec => GOV07ExposureBudgetWatchdogSpec}
+import com.realityengine.generated.gov08_latency_gate_sentinel.{MachineSpec => GOV08LatencyGateSentinelSpec}
+import com.realityengine.generated.gov09_near_miss_backlog_enforcer.{MachineSpec => GOV09NearMissBacklogEnforcerSpec}
+import com.realityengine.generated.gov10_synthetic_transparency_gate.{MachineSpec => GOV10SyntheticTransparencyGateSpec}
+import com.realityengine.generated.gov11_human_review_anti_bias_gate.{MachineSpec => GOV11HumanReviewAntiBiasGateSpec}
+import com.realityengine.generated.gov12_serious_incident_responder.{MachineSpec => GOV12SeriousIncidentResponderSpec}
+import com.realityengine.generated.gov13_control_crosswalk_assembler.{MachineSpec => GOV13ControlCrosswalkAssemblerSpec}
+import com.realityengine.generated.gov14_periodic_recertification_timer.{MachineSpec => GOV14PeriodicRecertificationTimerSpec}
+import com.realityengine.generated.gov15_break_glass_emergency_override.{MachineSpec => GOV15BreakGlassEmergencyOverrideSpec}
+import com.realityengine.generated.gov16_cross_domain_delegation_cap.{MachineSpec => GOV16CrossDomainDelegationCapSpec}
+import com.realityengine.generated.gov17_quorum_key_revocation_lifecycle.{MachineSpec => GOV17QuorumKeyRevocationLifecycleSpec}
 import com.realityengine.generated.hsph001_evaluability_readiness_signal_monitor.{MachineSpec => HSPH001EvaluabilityReadinessSignalMonitorSpec}
 import com.realityengine.generated.hsph002_evaluability_readiness_resource_router.{MachineSpec => HSPH002EvaluabilityReadinessResourceRouterSpec}
 import com.realityengine.generated.hsph003_evaluability_readiness_equity_guardrail.{MachineSpec => HSPH003EvaluabilityReadinessEquityGuardrailSpec}
@@ -1536,6 +1554,17 @@ import com.realityengine.generated.tfx147_executive_optimization_workforce_execu
 import com.realityengine.generated.tfx148_executive_optimization_compliance_executive_optimizer.{MachineSpec => TFX148ExecutiveOptimizationComplianceExecutiveOptimizerSpec}
 import com.realityengine.generated.tfx149_executive_optimization_cost_service_tradeoff_optimizer.{MachineSpec => TFX149ExecutiveOptimizationCostServiceTradeoffOptimizerSpec}
 import com.realityengine.generated.tfx150_executive_optimization_100_bus_fleet_command_center.{MachineSpec => TFX150ExecutiveOptimization100BusFleetCommandCenterSpec}
+import com.realityengine.generated.thr00_threat_level_rollup.{MachineSpec => THR00ThreatLevelRollupSpec}
+import com.realityengine.generated.thr01_agent_hijacking_detector.{MachineSpec => THR01AgentHijackingDetectorSpec}
+import com.realityengine.generated.thr02_memory_poisoning_detector.{MachineSpec => THR02MemoryPoisoningDetectorSpec}
+import com.realityengine.generated.thr03_malicious_tool_detector.{MachineSpec => THR03MaliciousToolDetectorSpec}
+import com.realityengine.generated.thr04_malicious_skill_detector.{MachineSpec => THR04MaliciousSkillDetectorSpec}
+import com.realityengine.generated.thr05_malicious_agent_detector.{MachineSpec => THR05MaliciousAgentDetectorSpec}
+import com.realityengine.generated.thr06_resource_exhaustion_detector.{MachineSpec => THR06ResourceExhaustionDetectorSpec}
+import com.realityengine.generated.thr07_decomposition_detector.{MachineSpec => THR07DecompositionDetectorSpec}
+import com.realityengine.generated.thr08_red_team_result_gate.{MachineSpec => THR08RedTeamResultGateSpec}
+import com.realityengine.generated.thr09_vendor_canary_drift.{MachineSpec => THR09VendorCanaryDriftSpec}
+import com.realityengine.generated.thr10_cross_domain_exposure.{MachineSpec => THR10CrossDomainExposureSpec}
 import com.realityengine.generated.transportationtfx001010interconnect.{MachineSpec => TransportationTfx001010InterconnectSpec}
 import com.realityengine.generated.transportationtfx011020interconnect.{MachineSpec => TransportationTfx011020InterconnectSpec}
 import com.realityengine.generated.transportationtfx021030interconnect.{MachineSpec => TransportationTfx021030InterconnectSpec}
@@ -2234,6 +2263,24 @@ object Machines {
     "FacilitiesMaintenanceResponseInterconnect" -> FacilitiesMaintenanceResponseInterconnectSpec,
     "FallDetection" -> FallDetectionSpec,
     "FallSensorMotionPreaggregator" -> FallSensorMotionPreaggregatorSpec,
+    "GOV00_governance-verdict-aggregator" -> GOV00GovernanceVerdictAggregatorSpec,
+    "GOV01_impact-dossier-lifecycle" -> GOV01ImpactDossierLifecycleSpec,
+    "GOV02_task-sufficiency-gate" -> GOV02TaskSufficiencyGateSpec,
+    "GOV03_socio-technical-bias-audit" -> GOV03SocioTechnicalBiasAuditSpec,
+    "GOV04_rule-epoch-promotion" -> GOV04RuleEpochPromotionSpec,
+    "GOV05_aibom-provenance-pin" -> GOV05AibomProvenancePinSpec,
+    "GOV06_quorum-consensus-monitor" -> GOV06QuorumConsensusMonitorSpec,
+    "GOV07_exposure-budget-watchdog" -> GOV07ExposureBudgetWatchdogSpec,
+    "GOV08_latency-gate-sentinel" -> GOV08LatencyGateSentinelSpec,
+    "GOV09_near-miss-backlog-enforcer" -> GOV09NearMissBacklogEnforcerSpec,
+    "GOV10_synthetic-transparency-gate" -> GOV10SyntheticTransparencyGateSpec,
+    "GOV11_human-review-anti-bias-gate" -> GOV11HumanReviewAntiBiasGateSpec,
+    "GOV12_serious-incident-responder" -> GOV12SeriousIncidentResponderSpec,
+    "GOV13_control-crosswalk-assembler" -> GOV13ControlCrosswalkAssemblerSpec,
+    "GOV14_periodic-recertification-timer" -> GOV14PeriodicRecertificationTimerSpec,
+    "GOV15_break-glass-emergency-override" -> GOV15BreakGlassEmergencyOverrideSpec,
+    "GOV16_cross-domain-delegation-cap" -> GOV16CrossDomainDelegationCapSpec,
+    "GOV17_quorum-key-revocation-lifecycle" -> GOV17QuorumKeyRevocationLifecycleSpec,
     "HSPH001_evaluability-readiness-signal-monitor" -> HSPH001EvaluabilityReadinessSignalMonitorSpec,
     "HSPH002_evaluability-readiness-resource-router" -> HSPH002EvaluabilityReadinessResourceRouterSpec,
     "HSPH003_evaluability-readiness-equity-guardrail" -> HSPH003EvaluabilityReadinessEquityGuardrailSpec,
@@ -3091,6 +3138,17 @@ object Machines {
     "TFX148_executive-optimization-compliance-executive-optimizer" -> TFX148ExecutiveOptimizationComplianceExecutiveOptimizerSpec,
     "TFX149_executive-optimization-cost-service-tradeoff-optimizer" -> TFX149ExecutiveOptimizationCostServiceTradeoffOptimizerSpec,
     "TFX150_executive-optimization-100-bus-fleet-command-center" -> TFX150ExecutiveOptimization100BusFleetCommandCenterSpec,
+    "THR00_threat-level-rollup" -> THR00ThreatLevelRollupSpec,
+    "THR01_agent-hijacking-detector" -> THR01AgentHijackingDetectorSpec,
+    "THR02_memory-poisoning-detector" -> THR02MemoryPoisoningDetectorSpec,
+    "THR03_malicious-tool-detector" -> THR03MaliciousToolDetectorSpec,
+    "THR04_malicious-skill-detector" -> THR04MaliciousSkillDetectorSpec,
+    "THR05_malicious-agent-detector" -> THR05MaliciousAgentDetectorSpec,
+    "THR06_resource-exhaustion-detector" -> THR06ResourceExhaustionDetectorSpec,
+    "THR07_decomposition-detector" -> THR07DecompositionDetectorSpec,
+    "THR08_red-team-result-gate" -> THR08RedTeamResultGateSpec,
+    "THR09_vendor-canary-drift" -> THR09VendorCanaryDriftSpec,
+    "THR10_cross-domain-exposure" -> THR10CrossDomainExposureSpec,
     "TransportationTfx001010Interconnect" -> TransportationTfx001010InterconnectSpec,
     "TransportationTfx011020Interconnect" -> TransportationTfx011020InterconnectSpec,
     "TransportationTfx021030Interconnect" -> TransportationTfx021030InterconnectSpec,
