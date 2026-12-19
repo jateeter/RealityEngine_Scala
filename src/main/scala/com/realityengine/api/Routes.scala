@@ -1499,8 +1499,11 @@ class Routes(
         // "The K-line store"); the store still writes, so status stays.
         path("health") { get { complete {
           val w = spaceRuntime.klineHealthWarnings
-          Json.fromFields(List("status" -> Json.fromString("healthy")) ++
-            (if (w.nonEmpty) List("warnings" -> Json.arr(w.map(Json.fromString): _*)) else Nil))
+          Json.fromFields(List(
+            "status"    -> Json.fromString("healthy"),
+            "timestamp" -> Json.fromLong(System.currentTimeMillis()),
+            "version"   -> Json.fromString("1.0.0")
+          ) ++ (if (w.nonEmpty) List("warnings" -> Json.arr(w.map(Json.fromString): _*)) else Nil))
         } } },
 
         // Prometheus metrics — text/plain exposition format on /api/metrics

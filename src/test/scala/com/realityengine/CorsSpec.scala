@@ -33,12 +33,16 @@ class CorsSpec extends AnyFlatSpec with Matchers with ScalatestRouteTest {
     }
   }
 
-  "GET /api/health" should "carry CORS headers on a normal response" in {
+  "GET /api/health" should "carry CORS headers and {status, timestamp, version} on a normal response" in {
     Get("/api/health") ~> testRoutes ~> check {
       status shouldBe StatusCodes.OK
       header("Access-Control-Allow-Origin").map(_.value) shouldBe Some("*")
       header("Access-Control-Allow-Methods") should be(defined)
       header("Access-Control-Allow-Headers") should be(defined)
+      val body = io.circe.parser.parse(responseAs[String]).toOption.get.hcursor
+      body.get[String]("status").toOption shouldBe Some("healthy")
+      body.get[Long]("timestamp").toOption.exists(_ > 0L) shouldBe true
+      body.get[String]("version").toOption.exists(_.nonEmpty) shouldBe true
     }
   }
 

@@ -1150,7 +1150,11 @@ class PerceptionRoutes(
       // The ISRE composition store's budget warnings, when there are any.
       get { complete {
         val w = com.realityengine.perception.isre.IsreRecorder.current.store.healthWarnings
-        Json.fromFields(List("status" -> "healthy".asJson) ++ (if (w.nonEmpty) List("warnings" -> w.asJson) else Nil))
+        Json.fromFields(List(
+          "status"    -> "healthy".asJson,
+          "timestamp" -> System.currentTimeMillis().asJson,
+          "version"   -> "1.0.0".asJson
+        ) ++ (if (w.nonEmpty) List("warnings" -> w.asJson) else Nil))
       } }
     },
 
