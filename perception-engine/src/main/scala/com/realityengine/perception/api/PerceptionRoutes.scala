@@ -1780,53 +1780,42 @@ class PerceptionRoutes(
     },
     path("api" / "integrations" / "openai" / "dispatch") {
       post { entity(as[Json]) { body =>
-        {
-            val input           = body.hcursor.get[String]("input").orElse(body.hcursor.get[String]("prompt")).getOrElse("")
-            val model           = body.hcursor.get[String]("model").getOrElse(openAiModel)
-            val sourceMappingId = body.hcursor.get[String]("sourceMappingId").getOrElse(openAiCompletionSourceMappingId)
-            val mapping         = sourceMappings.get(sourceMappingId)
-            val agentId         = body.hcursor.get[String]("agentId").orElse(body.hcursor.get[String]("agent")).getOrElse("openai")
-            val reqBody = PerceptionRoutes.openAiPayload(
-              body, model, input, sourceMappingId, agentId,
-              textFormat = openAiTextFormat(mapping),
-              contract = completionContractPrompt(mapping),
-            ).noSpaces
-            try {
-              val req = basicRequest.post(uri"$openAiBaseUrl/responses")
-              val resp = openAiApiKey.fold(req)(k => req.header("Authorization", s"Bearer $k"))
-                .contentType("application/json")
-                .body(reqBody)
-                .response(asString)
-                .send(sttpBackend)
-              if (resp.isSuccess) {
-                val parsed = resp.body.toOption.flatMap(b => io.circe.parser.parse(b).toOption).getOrElse(Json.Null)
-                assertOpenAiReady(parsed) match {
-                  case Left(error) =>
-                    complete(StatusCodes.BadGateway -> Json.obj(
-                      "success" -> false.asJson,
-                      "provider" -> "openai".asJson,
-                      "error" -> error.asJson,
-                      "receipt" -> receipt("openai", "failed", model, parsed.hcursor.get[String]("id").toOption, Some(error)),
-                    ))
-                  case Right(_) =>
-                    val outputText = openAiOutputText(parsed)
-                    val cJson = io.circe.parser.parse(outputText).toOption.getOrElse(Json.Null)
-                    completionValuesFromContent(cJson, mapping) match {
-                      case Right(values) =>
-                        val record = ingestCompletion(Json.obj(
-                          "provider" -> "openai".asJson,
-                          "agent" -> agentId.asJson,
-                          "sourceMappingId" -> sourceMappingId.asJson,
-                          "values" -> values.asJson,
-                          "metadata" -> Json.obj("model" -> model.asJson, "responseId" -> parsed.hcursor.get[String]("id").toOption.asJson),
-                        ))
-                        complete(Json.obj(
-                          "success" -> true.asJson,
-                          "provider" -> "openai".asJson,
-                          "outputText" -> outputText.asJson,
-                          "record" -> record,
-                          "receipt" -> receipt("openai", "sent", model, parsed.hcursor.get[String]("id").toOption),
-                        ))
+        PerceptionRoutes.validateOpenAiDispatch(body) match {
+          case Left(err) =>
+            complete(StatusCodes.BadRequest -> Json.obj("error" -> err.asJson))
+          case Right((maybeDispatchId, maybeInput)) =>
+            val resolvedInput: Either[String, String] = maybeInput match {
+              case Some(nonEmpty) => Right(nonEmpty)
+              case None =>
+                val dispatchId = maybeDispatchId.get
+                dispatchLedger.get().find(_.hcursor.get[String]("id").toOption.contains(dispatchId)) match {
+                  case None         => Left("Dispatch record not found")
+                  case Some(record) => Right(record.noSpaces)
+                }
+            }
+            resolvedInput match {
+              case Left(notFound) =>
+                complete(StatusCodes.NotFound -> Json.obj("error" -> notFound.asJson))
+              case Right(input) =>
+                val model           = body.hcursor.get[String]("model").getOrElse(openAiModel)
+                val sourceMappingId = body.hcursor.get[String]("sourceMappingId").getOrElse(openAiCompletionSourceMappingId)
+                val mapping         = sourceMappings.get(sourceMappingId)
+                val agentId         = body.hcursor.get[String]("agentId").orElse(body.hcursor.get[String]("agent")).getOrElse("openai")
+                val reqBody = PerceptionRoutes.openAiPayload(
+                  body, model, input, sourceMappingId, agentId,
+                  textFormat = openAiTextFormat(mapping),
+                  contract = completionContractPrompt(mapping),
+                ).noSpaces
+                try {
+                  val req = basicRequest.post(uri"$openAiBaseUrl/responses")
+                  val resp = openAiApiKey.fold(req)(k => req.header("Authorization", s"Bearer $k"))
+                    .contentType("application/json")
+                    .body(reqBody)
+                    .response(asString)
+                    .send(sttpBackend)
+                  if (resp.isSuccess) {
+                    val parsed = resp.body.toOption.flatMap(b => io.circe.parser.parse(b).toOption).getOrElse(Json.Null)
+                    assertOpenAiReady(parsed) match {
                       case Left(error) =>
                         complete(StatusCodes.BadGateway -> Json.obj(
                           "success" -> false.asJson,
@@ -1834,13 +1823,40 @@ class PerceptionRoutes(
                           "error" -> error.asJson,
                           "receipt" -> receipt("openai", "failed", model, parsed.hcursor.get[String]("id").toOption, Some(error)),
                         ))
+                      case Right(_) =>
+                        val outputText = openAiOutputText(parsed)
+                        val cJson = io.circe.parser.parse(outputText).toOption.getOrElse(Json.Null)
+                        completionValuesFromContent(cJson, mapping) match {
+                          case Right(values) =>
+                            val record = ingestCompletion(Json.obj(
+                              "provider" -> "openai".asJson,
+                              "agent" -> agentId.asJson,
+                              "sourceMappingId" -> sourceMappingId.asJson,
+                              "values" -> values.asJson,
+                              "metadata" -> Json.obj("model" -> model.asJson, "responseId" -> parsed.hcursor.get[String]("id").toOption.asJson),
+                            ))
+                            complete(Json.obj(
+                              "success" -> true.asJson,
+                              "provider" -> "openai".asJson,
+                              "outputText" -> outputText.asJson,
+                              "record" -> record,
+                              "receipt" -> receipt("openai", "sent", model, parsed.hcursor.get[String]("id").toOption),
+                            ))
+                          case Left(error) =>
+                            complete(StatusCodes.BadGateway -> Json.obj(
+                              "success" -> false.asJson,
+                              "provider" -> "openai".asJson,
+                              "error" -> error.asJson,
+                              "receipt" -> receipt("openai", "failed", model, parsed.hcursor.get[String]("id").toOption, Some(error)),
+                            ))
+                        }
                     }
+                  } else {
+                    complete(StatusCodes.BadGateway -> Json.obj("error" -> resp.body.fold(identity, identity).asJson))
+                  }
+                } catch { case e: Exception =>
+                  complete(StatusCodes.ServiceUnavailable -> Json.obj("error" -> e.getMessage.asJson))
                 }
-              } else {
-                complete(StatusCodes.BadGateway -> Json.obj("error" -> resp.body.fold(identity, identity).asJson))
-              }
-            } catch { case e: Exception =>
-              complete(StatusCodes.ServiceUnavailable -> Json.obj("error" -> e.getMessage.asJson))
             }
         }
       } }
@@ -2679,6 +2695,28 @@ object PerceptionRoutes {
   val OpenAiInstructions: String =
     "You are a PE-controlled OpenAI adapter. Analyze the trigger envelope and respond as JSON. " +
     "When committing a PE completion, include a numeric values array matching the configured source mapping."
+
+  /** Validate POST /api/integrations/openai/dispatch body before calling upstream
+    * (RealityEngine_Scala#262). Rejects non-objects and bodies missing both a
+    * dispatchId/id and a non-empty input/prompt with 400 Bad Request rather than
+    * forwarding an empty request to the provider and answering 502. */
+  def validateOpenAiDispatch(body: Json): Either[String, (Option[String], Option[String])] = {
+    if (!body.isObject) {
+      Left("OpenAI dispatch body must be a JSON object")
+    } else {
+      val c = body.hcursor
+      val dispatchId = c.get[String]("dispatchId").toOption
+        .orElse(c.get[String]("id").toOption)
+        .map(_.trim).filter(_.nonEmpty)
+      val input = c.get[String]("input").toOption
+        .orElse(c.get[String]("prompt").toOption)
+        .map(_.trim).filter(_.nonEmpty)
+      if (dispatchId.isEmpty && input.isEmpty)
+        Left("OpenAI dispatch requires dispatchId or non-empty input")
+      else
+        Right((dispatchId, input))
+    }
+  }
 
   /** The Responses API body for POST /api/integrations/openai/dispatch. A
     * request's own `text`, or an explicit `responseFormatMode`, wins. A model
