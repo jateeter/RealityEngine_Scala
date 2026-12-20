@@ -1,0 +1,5 @@
+{
+  "schema": 1,
+  "purpose": "R1 ratchet for Scala RE corpus conformance (RealityEngine_Scala#261). Any unexpected failure or stale entry fails R1.",
+  "entries": {}
+}
