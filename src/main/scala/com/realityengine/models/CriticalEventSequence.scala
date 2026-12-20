@@ -158,7 +158,7 @@ class CriticalEventSequence(
 
     for (vector <- getActiveVectors) {
       // Read the chain BEFORE transitioning. RealityEvent.transition
-      // deactivates a transitional vector on a match (RealityEvent.scala:142),
+      // deactivates every matched non-initial vector (RealityEngine_CI#1028),
       // and clearActive() drops the predecessor chain with the activation — so
       // reading provenanceChain afterwards returns just the vector's own id and
       // the trail is lost one hop at a time. That truncated dlx-017 to

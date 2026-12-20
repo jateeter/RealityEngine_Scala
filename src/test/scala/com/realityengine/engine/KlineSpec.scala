@@ -148,7 +148,10 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     at(x, "close", "step") shouldBe Json.fromLong(4)
     at(y, "chain") shouldBe at(x, "id")
     at(y, "fedBy") shouldBe Json.arr(at(x, "id"))
-    at(z, "outcome") shouldBe Json.fromString("completed")
+    // z holds b at step 5; b no longer stays Active by matching
+    // (RealityEngine_CI#1028), so the c at step 6 belongs to an earlier
+    // K-line's path and z is subsumed.
+    at(z, "outcome") shouldBe Json.fromString("subsumed")
     at(z, "continues") shouldBe at(x, "id")
     at(z, "chain") shouldBe at(z, "id")
     at(z, "fedBy") shouldBe Json.arr(at(y, "id"))
@@ -228,7 +231,10 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     val c = find(r.records, "Linear", "completed", 0)
     c shouldBe defined
     path(c.get) shouldBe Seq("e0@0", "e1@1", "e2@2")
-    c.get.hcursor.downField("sustain").get[Long]("through") shouldBe Right(3L)
+    // A matched event keeps nothing (RealityEngine_CI#1028): e2 is not Active
+    // at step 3, so its sustain is the completing step alone, and has ended.
+    c.get.hcursor.downField("sustain").get[Long]("through") shouldBe Right(2L)
+    c.get.hcursor.downField("sustain").get[Boolean]("ended") shouldBe Right(true)
     val a = find(r.records, "Linear", "abandoned", 5)
     a shouldBe defined
     a.get.hcursor.downField("difference").get[Int]("elementIndex") shouldBe Right(0)
@@ -242,16 +248,29 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     find(r.records, "One", "completed", 3) shouldBe defined
   }
 
+  // Two open K-lines pass the same successor Active on one step: L1 on m0 m1
+  // m1b, L2 on mY mZ. The older claims m2; the younger's claim is refused and,
+  // holding nothing, it is subsumed. A matched event keeps nothing
+  // (RealityEngine_CI#1028), so a merge is two paths reaching one event on the
+  // same step.
   "A merge" should "subsume the younger K-line" in {
     val r = new Rig(Seq(machine("Merge", 6, 16, "mg", Seq(
       event("m0", Seq(1, 0), initial = true, Seq("m1"), output = false),
-      event("m1", Seq(1, 0), initial = false, Seq("m2"), output = false),
+      event("m1", Seq(0, 1), initial = false, Seq("m1b"), output = false),
+      event("m1b", Seq(1, 1), initial = false, Seq("m2"), output = false),
+      event("mY", Seq(0, 1), initial = true, Seq("mZ"), output = false),
+      event("mZ", Seq(1, 1), initial = false, Seq("m2"), output = false),
       event("m2", Seq(1, 0), initial = false, Nil, output = true)))))
-    (1 to 3).foreach(_ => r.step(6 -> 1))
+    r.step(6 -> 1)            // 0: L1 departs on m0, holds m1
+    r.step(7 -> 1)            // 1: L1 -> m1b; L2 departs on mY, holds mZ
+    r.step(6 -> 1, 7 -> 1)    // 2: both pass m2 Active: L2 is subsumed
+    r.step(6 -> 1)            // 3: L1's m2 completes
     val older = find(r.records, "Merge", "completed", 0)
     val younger = find(r.records, "Merge", "subsumed", 1)
     older shouldBe defined
+    path(older.get) shouldBe Seq("m0@0", "m1@1", "m1b@2", "m2@3")
     younger shouldBe defined
+    path(younger.get) shouldBe Seq("mY@1", "mZ@2")
     younger.get.hcursor.get[String]("subsumedBy") shouldBe older.get.hcursor.get[String]("id")
   }
 
