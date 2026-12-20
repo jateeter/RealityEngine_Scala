@@ -34,7 +34,8 @@ class MachineCorpusRegistrySpec extends AnyFlatSpec with Matchers with BeforeAnd
       .getOrElse(new File(".").getCanonicalFile)
 
   private def machineCorpusDir: File =
-    new File(repoRoot.getParentFile, "RealityEngine_Machines/machines")
+    sys.env.get("RE_MACHINES_DIR").map(_.trim).filter(_.nonEmpty).map(new File(_))
+      .getOrElse(new File(repoRoot.getParentFile, "RealityEngine_Machines/machines"))
 
   private def machineIdFromFile(file: File): String =
     "machine-" + file.getName.stripSuffix(".json").toLowerCase.replaceAll("[^a-z0-9]+", "-")
