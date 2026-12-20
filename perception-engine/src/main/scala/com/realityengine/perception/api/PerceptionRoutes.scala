@@ -1347,10 +1347,33 @@ class PerceptionRoutes(
     },
 
     // ── Reset ───────────────────────────────────────────────────────────────
+    // clearAudit — opt-in, default false (SURFACE_SPEC.md; RealityEngine_CI#1025).
+    // Absent or false, the dispatch and localAI ledgers survive the reset; true
+    // clears both. extractStrictEntity allows bodyless POSTs without rejection.
     path("api" / "reset") {
       post {
-        resetAndBroadcast()
-        complete(Json.obj("success" -> true.asJson))
+        parameter("clearAudit".?) { clearQueryRaw =>
+          extractStrictEntity(3.seconds) { strict =>
+            val clearQuery = clearQueryRaw.map(v => v.equalsIgnoreCase("true") || v == "1")
+            val raw = strict.data.utf8String
+            val clearBody = io.circe.parser.parse(raw).toOption.flatMap { json =>
+              val c = json.hcursor.downField("clearAudit")
+              c.as[Boolean].toOption.orElse(
+                c.as[String].toOption.map(v => v.equalsIgnoreCase("true") || v == "1")
+              )
+            }
+            val clearAudit = clearQuery.orElse(clearBody).getOrElse(false)
+            resetAndBroadcast()
+            if (clearAudit) {
+              dispatchLedger.set(Vector.empty)
+              localAiLedger.set(Vector.empty)
+            }
+            complete(Json.obj(
+              "success"      -> true.asJson,
+              "auditCleared" -> clearAudit.asJson
+            ))
+          }
+        }
       }
     },
 
