@@ -425,7 +425,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     pendingRedeployed = Vector.empty
     if (klines.capture) {
       try {
-        klines.onStep(step, commit, sim, machines.values, isre, osre, corpusFingerprint)
+        klines.onStep(step, commit, sim, machines.values, isre, osre, corpusFingerprint, heldSnapshot)
       } catch { case e: Throwable => klineFailed(e) }
     }
   }
@@ -452,7 +452,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   def setKlineCapture(on: Boolean): Unit = stepLock.synchronized {
     if (on && !klines.capture) {
       // Mid-drive: the paths in flight open `entry` K-lines.
-      try { klines.startCapture(); klines.setBaseline(machines.values) } catch { case e: Throwable => klineFailed(e) }
+      try { klines.startCapture(); klines.setBaseline(machines.values, heldSnapshot) } catch { case e: Throwable => klineFailed(e) }
     }
     else if (!on) klines.capture = false
   }
@@ -650,7 +650,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       stepLock.notifyAll()
     }
     // A restore is a reset for capture; the paths it restored in flight open `entry` K-lines.
-    if (klines.capture) { try { klines.onReset(); klines.setBaseline(machines.values) } catch { case e: Throwable => klineFailed(e) } }
+    if (klines.capture) { try { klines.onReset(); klines.setBaseline(machines.values, heldSnapshot) } catch { case e: Throwable => klineFailed(e) } }
     if (corpus) completedStep else immediateStepCount - 1L
   }
 

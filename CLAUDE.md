@@ -152,7 +152,7 @@ step completion point (`recordTrajectory`, after the commit tick and
 arbitration retention) by the same algorithm as RealityEngine_CPP
 `src/kline.cpp` and RealityEngine_LSP `src/kline.lisp`: the tracker reads each
 committed step's sequence results and the machines' active events, never
-re-deriving the transition rule, and appends closed K-lines (`re-kline/3`, SURFACE_SPEC "Windows" phase 1 and its
+re-deriving the transition rule, and appends closed K-lines (`re-kline/4`: `/3` plus `heldBefore`, the held output regions before the K-line opened, RealityEngine_CI#1134; SURFACE_SPEC "Windows" phase 1 and its
 "Readings that pin the rules", RealityEngine_CI#911) and
 `sustain-end` events to `<INSTANCE_KLINE_DIR>/<uuid>/` (default the clock dir's
 sibling `klines/`), forced to disk before the completion is published, with
@@ -171,7 +171,7 @@ an `entry` after capture starts mid-drive (`setBaseline`, also called after a
 restore), `windowed` and its continuation, splices (RealityEngine_CI#1103: RS1 -> RS2 and
 back, each a new `kind: "splice"` record naming the machine change, between two
 CESs of one machine and across domains; nothing closes `fed-back`), a
-self-feeding run, CES disjointness, a `re-kline-bundle/3`
+self-feeding run, CES disjointness, a `re-kline-bundle/4`
 export, and flow windows (`quiescent` with and without an episode, `windowed` and its
 continuation). `MachineLoader` throws `NotDisjoint` for a machine whose CESs are not
 disjoint: boot skips it, and the POST routes answer 422.
