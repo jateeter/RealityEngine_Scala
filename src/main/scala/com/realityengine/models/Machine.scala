@@ -31,6 +31,18 @@ class Machine(
     * ingestion assigns (no `id`): the corpus fingerprint's input
     * (RealityEngine_CI#603). Json.Null for a machine built in code. */
   var declared: Json = Json.Null
+
+  /** Whether the output a final event presents is latched: the event's
+    * `latchedOutput`, else its CES's, else the machine's, else single-shot
+    * (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3). */
+  def outputLatched(sequenceId: String, eventId: String): Boolean = {
+    def byId(arr: Option[Json], id: String): Option[Json] =
+      arr.flatMap(_.asArray).flatMap(_.find(_.hcursor.get[String]("id").toOption.contains(id)))
+    val seq = byId(declared.hcursor.downField("sequences").focus, sequenceId)
+    val ev  = byId(seq.flatMap(_.hcursor.downField("events").focus), eventId)
+    List(ev, seq, Some(declared)).flatten.iterator
+      .flatMap(_.hcursor.get[Boolean]("latchedOutput").toOption).nextOption().getOrElse(false)
+  }
   /** mutation-bus interconnections by id: (busInputRegion, busOutputRegion),
     * and the notification one's id (SURFACE_SPEC "Re-deployment", #972). */
   var buses: Map[String, (RegionMapping, RegionMapping)] = Map.empty

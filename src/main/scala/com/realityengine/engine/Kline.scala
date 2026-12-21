@@ -626,7 +626,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     baselineSet = false
 
     val rec = new StepRecord(step, commit, isre, osre,
-      sim.mergeBatch.map(op => Op(op.machineName, op.region, op.values, op.sequenceIds)))
+      sim.mergeBatch.filterNot(_.hold).map(op => Op(op.machineName, op.region, op.values, op.sequenceIds)))
     val beforeOf = mutable.HashMap.empty[String, List[Active]]
     byName.foreach { case (n, m) =>
       m.perceptualMapping.foreach(pm => rec.regions(n) = (pm.input, Some(pm.output)))

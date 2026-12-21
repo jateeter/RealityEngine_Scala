@@ -190,6 +190,19 @@ request's `RE-Clock` (`presentedClock`), kept beside the source so
 initial value. Routes: `GET /api/isre-composition`, `/stats`, `POST /export`;
 `IsreSpec`.
 
+## Latched and single-shot outputs (RealityEngine_CI#1028 part 2)
+
+SURFACE_SPEC 1.6.3, the port of C++ `apply_output_latches`, in
+`PerceptualSpaceRuntime.runPhases`. `Machine.outputLatched` reads
+`latchedOutput` from the declared machine (event, CES, machine; default
+single-shot). `heldOutputs` keeps each presented region; a region a machine
+does not present into gets a `hold` merge entry when it holds a latched cell,
+and its unlatched cells are committed `-1` when no contribution writes them.
+`Arbiter.resolve` reads `-1` as abstaining; the RE's ISRE and the PE's
+`assembleFull` read it as `0`; trigger dispatch, K-line ops and snapshot
+contributions skip hold entries. Reset and restore clear the held cells.
+`LatchSpec`.
+
 ## Lane TLS
 
 With `RE_TLS_CERT` set (RealityEngine_CI#668, this repo's #210), the RE and PE

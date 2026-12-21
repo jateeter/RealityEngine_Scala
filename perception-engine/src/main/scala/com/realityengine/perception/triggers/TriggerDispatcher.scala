@@ -53,7 +53,8 @@ final class TriggerDispatcher(
     if (!enabled) return Vector.empty
     val ops = step.hcursor.downField("mergeBatch").as[Vector[Json]].getOrElse(Vector.empty)
     if (ops.isEmpty) return Vector.empty
-    ops.flatMap { op =>
+    // A hold entry asserts nothing, so it dispatches nothing (1.6.3).
+    ops.filterNot(_.hcursor.get[Boolean]("hold").getOrElse(false)).flatMap { op =>
       try dispatchOne(op)
       catch { case _: Exception => dispatchErrorsN.incrementAndGet(); None }
     }

@@ -164,7 +164,8 @@ object JsonProtocol {
       "klines"      -> Json.arr()
     )
     val withGov = op.governance.fold(base)(g => base.mapObject(_.add("governance", g.asJson)))
-    op.deprecation.fold(withGov)(d => withGov.mapObject(_.add("deprecation", d.asJson)))
+    val withDep = op.deprecation.fold(withGov)(d => withGov.mapObject(_.add("deprecation", d.asJson)))
+    if (op.hold) withDep.mapObject(_.add("hold", Json.True)) else withDep
   }
 
   implicit val encodeTrajectoryCell: Encoder[TrajectoryCell] = Encoder.instance { c =>

@@ -310,8 +310,16 @@ case class MergeOperation(
   values:      Vector[Double],
   provenance:  List[String]            = Nil,
   governance:  Option[PagingDecision]  = None,
-  deprecation: Option[DeprecationMark] = None
+  deprecation: Option[DeprecationMark] = None,
+  /** A hold entry (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3):
+    * never an assertion. */
+  hold:        Boolean                 = false
 )
+
+/** What an output region holds since its last presentation (SURFACE_SPEC
+  * 1.6.3): each cell's value and whether it is latched. */
+case class HeldRegion(machineName: String, outputMergeTransformation: String, region: RegionMapping,
+                      values: Vector[Double], latched: Vector[Boolean])
 
 case class SimulationStep(
   stepNumber:     Int,
