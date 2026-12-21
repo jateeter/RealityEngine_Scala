@@ -11,8 +11,16 @@ import io.circe.syntax._
  */
 object JsonProtocol {
 
-  implicit val encodeOutputVector: Encoder[OutputVector] = Encoder.instance { ov =>
+  implicit val encodeAssertedOutputMember: Encoder[AssertedOutputMember] = Encoder.instance { m =>
     Json.obj(
+      "outputVectorId" -> Json.fromString(m.outputVectorId),
+      "vector"         -> m.vector.asJson,
+      "provenance"     -> m.provenance.asJson
+    )
+  }
+
+  implicit val encodeOutputVector: Encoder[OutputVector] = Encoder.instance { ov =>
+    val base = List(
       "id"         -> Json.fromString(ov.id),
       "vector"     -> ov.vector.asJson,
       "metadata"   -> ov.metadata.asJson,
@@ -23,6 +31,11 @@ object JsonProtocol {
       // that left this surface unchanged (RealityEngine_CI#410).
       "provenance" -> ov.provenance.asJson
     )
+    val fields =
+      if (ov.assertedOutputs.nonEmpty)
+        base :+ ("assertedOutputs" -> ov.assertedOutputs.asJson)
+      else base
+    Json.fromFields(fields)
   }
 
   implicit val encodeSequenceResult: Encoder[SequenceResult] = Encoder.instance { sr =>
@@ -164,7 +177,8 @@ object JsonProtocol {
       "klines"      -> Json.arr()
     )
     val withGov = op.governance.fold(base)(g => base.mapObject(_.add("governance", g.asJson)))
-    op.deprecation.fold(withGov)(d => withGov.mapObject(_.add("deprecation", d.asJson)))
+    val withDep = op.deprecation.fold(withGov)(d => withGov.mapObject(_.add("deprecation", d.asJson)))
+    if (op.hold) withDep.mapObject(_.add("hold", Json.True)) else withDep
   }
 
   implicit val encodeTrajectoryCell: Encoder[TrajectoryCell] = Encoder.instance { c =>

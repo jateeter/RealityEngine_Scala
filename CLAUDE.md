@@ -152,7 +152,7 @@ step completion point (`recordTrajectory`, after the commit tick and
 arbitration retention) by the same algorithm as RealityEngine_CPP
 `src/kline.cpp` and RealityEngine_LSP `src/kline.lisp`: the tracker reads each
 committed step's sequence results and the machines' active events, never
-re-deriving the transition rule, and appends closed K-lines (`re-kline/2`, SURFACE_SPEC "Windows" phase 1 and its
+re-deriving the transition rule, and appends closed K-lines (`re-kline/3`, SURFACE_SPEC "Windows" phase 1 and its
 "Readings that pin the rules", RealityEngine_CI#911) and
 `sustain-end` events to `<INSTANCE_KLINE_DIR>/<uuid>/` (default the clock dir's
 sibling `klines/`), forced to disk before the completion is published, with
@@ -168,8 +168,10 @@ holds first (`startCapture`). `KlineSpec` covers the
 boundaries and the store, and each window rule, the same cases as C++ and LSP:
 the interest histogram, a dwell run, a loop with re-entry into an initial event,
 an `entry` after capture starts mid-drive (`setBaseline`, also called after a
-restore), `windowed` and its continuation, an RS1 -> RS2 chain with `fed-back`
-and `feedback`, a self-feeding run, CES disjointness, a `re-kline-bundle/2`
+restore), `windowed` and its continuation, splices (RealityEngine_CI#1103: RS1 -> RS2 and
+back, each a new `kind: "splice"` record naming the machine change, between two
+CESs of one machine and across domains; nothing closes `fed-back`), a
+self-feeding run, CES disjointness, a `re-kline-bundle/3`
 export, and flow windows (`quiescent` with and without an episode, `windowed` and its
 continuation). `MachineLoader` throws `NotDisjoint` for a machine whose CESs are not
 disjoint: boot skips it, and the POST routes answer 422.
@@ -187,6 +189,19 @@ request's `RE-Clock` (`presentedClock`), kept beside the source so
 `isreStoreMaxBytes` are on `PATCH /api/config`; `RE_ISRE_CAPTURE=1` sets the
 initial value. Routes: `GET /api/isre-composition`, `/stats`, `POST /export`;
 `IsreSpec`.
+
+## Latched and single-shot outputs (RealityEngine_CI#1028 part 2)
+
+SURFACE_SPEC 1.6.3, the port of C++ `apply_output_latches`, in
+`PerceptualSpaceRuntime.runPhases`. `Machine.outputLatched` reads
+`latchedOutput` from the declared machine (event, CES, machine; default
+single-shot). `heldOutputs` keeps each presented region; a region a machine
+does not present into gets a `hold` merge entry when it holds a latched cell,
+and its unlatched cells are committed `-1` when no contribution writes them.
+`Arbiter.resolve` reads `-1` as abstaining; the RE's ISRE and the PE's
+`assembleFull` read it as `0`; trigger dispatch, K-line ops and snapshot
+contributions skip hold entries. Reset and restore clear the held cells.
+`LatchSpec`.
 
 ## Lane TLS
 

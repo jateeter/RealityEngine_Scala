@@ -328,17 +328,35 @@ class Routes(
     * runtime's `OutputVector` carried no chain; it carries one now, so the key
     * reports the evidence rather than its own absence.
     */
-  private def engineOutputJson(ov: OutputVector): Json = Json.obj(
-    "id"         -> Json.fromString(ov.id),
-    "vector"     -> Json.arr(ov.vector.map(Json.fromDoubleOrNull): _*),
-    "metadata"   -> Json.fromFields(ov.metadata.toSeq),
-    "timestamp"  -> Json.fromLong(ov.timestamp),
-    // The evidence chain, no longer a hardcoded empty array. The model gap the
-    // comment above called "tracked separately" is filled: `OutputVector` now
-    // carries `provenance`, stamped at `transition` from the same
-    // `provenanceChain` C++ uses (RealityEngine_CI#410).
-    "provenance" -> Json.arr(ov.provenance.map(Json.fromString): _*)
-  )
+  private def engineOutputJson(entry: (OutputVector, Option[Vector[Double]])): Json = {
+    val (ov, merged) = entry
+    val base = List(
+      "id"         -> Json.fromString(ov.id),
+      "vector"     -> Json.arr(ov.vector.map(Json.fromDoubleOrNull): _*),
+      "metadata"   -> Json.fromFields(ov.metadata.toSeq),
+      "timestamp"  -> Json.fromLong(ov.timestamp),
+      // The evidence chain, no longer a hardcoded empty array. The model gap the
+      // comment above called "tracked separately" is filled: `OutputVector` now
+      // carries `provenance`, stamped at `transition` from the same
+      // `provenanceChain` C++ uses (RealityEngine_CI#410).
+      "provenance" -> Json.arr(ov.provenance.map(Json.fromString): _*)
+    )
+    val withAsserted =
+      if (ov.assertedOutputs.nonEmpty)
+        base :+ ("assertedOutputs" -> Json.arr(ov.assertedOutputs.map { m =>
+          Json.obj(
+            "outputVectorId" -> Json.fromString(m.outputVectorId),
+            "vector"         -> Json.arr(m.vector.map(Json.fromDoubleOrNull): _*),
+            "provenance"     -> Json.arr(m.provenance.map(Json.fromString): _*)
+          )
+        }: _*))
+      else base
+    val mergedJson = merged match {
+      case Some(v) => Json.arr(v.map(Json.fromDoubleOrNull): _*)
+      case None    => Json.Null
+    }
+    Json.fromFields(withAsserted :+ ("mergedOutput" -> mergedJson))
+  }
 
   private def recordEngineHistory(item: Json): Unit = {
     engineHistory.addFirst(item)
@@ -2485,8 +2503,8 @@ class Routes(
         pathPrefix("klines") {
           concat(
             pathEndOrSingleSlash { get { parameters("outcome".?, "machine".?, "sequence".?, "since".?, "limit".?,
-                                                    "kind".?, "openReason".?, "chain".?) {
-              (outcome, machine, sequence, since, limit, kind, openReason, chain) =>
+                                                    "kind".?, "openReason".?) {
+              (outcome, machine, sequence, since, limit, kind, openReason) =>
                 def nonNegative(raw: Option[String], default: Long): Option[Long] = raw match {
                   case None | Some("") => Some(default)
                   case Some(r) if r.forall(_.isDigit) => r.toLongOption
@@ -2495,8 +2513,7 @@ class Routes(
                 (nonNegative(since, 0L), nonNegative(limit, 100L)) match {
                   case (Some(s), Some(l)) =>
                     complete(spaceRuntime.klineList(outcome.filter(_.nonEmpty), machine.filter(_.nonEmpty),
-                      sequence.filter(_.nonEmpty), s, l.toInt, kind.filter(_.nonEmpty), openReason.filter(_.nonEmpty),
-                      chain.filter(_.nonEmpty)))
+                      sequence.filter(_.nonEmpty), s, l.toInt, kind.filter(_.nonEmpty), openReason.filter(_.nonEmpty)))
                   case _ => complete(StatusCodes.BadRequest ->
                     Json.obj("error" -> Json.fromString("since and limit are non-negative integers")))
                 }

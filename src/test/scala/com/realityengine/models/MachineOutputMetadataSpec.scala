@@ -36,4 +36,11 @@ class MachineOutputMetadataSpec extends AnyFlatSpec with Matchers {
   it should "not fold its members' descriptions into its own metadata" in {
     decision.machineOutput.flatMap(_.metadata.get("descriptions")) shouldBe None
   }
+
+  it should "carry every asserting member in assertedOutputs in canonical fold order (#164 Reading 2)" in {
+    val members = decision.machineOutput.map(_.assertedOutputs).getOrElse(fail("no pick"))
+    members.map(_.outputVectorId) shouldBe List("out-a", "out-b")
+    members.map(_.vector) shouldBe List(Vector(1.0, 0.0), Vector(1.0, 0.0))
+    members.map(_.provenance) shouldBe List(List("in-out-a"), List("in-out-b"))
+  }
 }

@@ -108,6 +108,14 @@ object Arbiter {
               entry: Option[RegistryEntry]): (Double, Option[ArbitrationRecord]) = {
     if (contributions.isEmpty) return (0.0, None)
 
+    // -1, the don't-care a hold entry carries for an unlatched cell, abstains
+    // (SURFACE_SPEC 1.6.1, 1.6.3): the cell resolves over the rest, and is -1
+    // when every contribution abstains.
+    if (contributions.exists(_.value == -1.0)) {
+      val present = contributions.filter(_.value != -1.0)
+      return if (present.isEmpty) (-1.0, None) else resolve(cell, instant, present, entry)
+    }
+
     // A single contributor resolves to itself regardless of declared rule
     // (contract 4.5), and needs no record.
     if (contributions.size == 1) return (contributions.head.value, None)

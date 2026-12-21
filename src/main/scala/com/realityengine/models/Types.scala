@@ -100,6 +100,12 @@ object VectorState {
 
 // ── Output vector ─────────────────────────────────────────────────────────────
 
+case class AssertedOutputMember(
+  outputVectorId: String,
+  vector:         Vector[Double],
+  provenance:     List[String]
+)
+
 case class OutputVector(
   id:        String,
   vector:    Vector[Double],
@@ -112,7 +118,11 @@ case class OutputVector(
     * `provenance` "for shape, empty for now". It is not empty now: the chain
     * this mirrors, `RealityEvent.provenanceChain`, already existed
     * (RealityEngine_CI#410). */
-  provenance: List[String] = Nil
+  provenance:      List[String]               = Nil,
+  /** Non-empty on combined `machineOutput` values: every asserting member's
+    * corpus `outputVectorId`, `vector`, and `provenance` in canonical fold
+    * order (owner ruling 2026-12-20, RealityEngine_Machines#164 Reading 2). */
+  assertedOutputs: List[AssertedOutputMember] = Nil
 )
 
 // ── Perceptual mapping ────────────────────────────────────────────────────────
@@ -310,8 +320,16 @@ case class MergeOperation(
   values:      Vector[Double],
   provenance:  List[String]            = Nil,
   governance:  Option[PagingDecision]  = None,
-  deprecation: Option[DeprecationMark] = None
+  deprecation: Option[DeprecationMark] = None,
+  /** A hold entry (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3):
+    * never an assertion. */
+  hold:        Boolean                 = false
 )
+
+/** What an output region holds since its last presentation (SURFACE_SPEC
+  * 1.6.3): each cell's value and whether it is latched. */
+case class HeldRegion(machineName: String, outputMergeTransformation: String, region: RegionMapping,
+                      values: Vector[Double], latched: Vector[Boolean])
 
 case class SimulationStep(
   stepNumber:     Int,

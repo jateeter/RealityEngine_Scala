@@ -228,7 +228,7 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
       } else {
         val kline = Json.obj("id" -> id.asJson, "instance" -> instance.asJson,
           "focal" -> Json.obj("machine" -> machine.asJson, "machineId" -> machineId(machine).asJson, "sequence" -> sequence.asJson),
-          "open" -> open, "chain" -> field("chain"), "continues" -> field("continues"), "fedBy" -> field("fedBy"))
+          "open" -> open, "continues" -> field("continues"))
         val f = lifecycle("/klines/frames", Json.obj("key" -> fk.asJson, "kline" -> kline,
           "corpus" -> step.hcursor.downField("corpus").focus.getOrElse(Json.Null)), key)
         lock.synchronized {

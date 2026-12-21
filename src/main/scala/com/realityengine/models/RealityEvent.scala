@@ -130,7 +130,10 @@ class RealityEvent(
 
   /**
    * Returns (matched, nextVectorIds, outputVectors, matchResult).
-   * Deactivates transitional vectors (non-initial, no outputs) after a match.
+   * A matched event keeps nothing, final or not: a non-initial event clears
+   * its Active after a match, and the sequence passes Active to every follower
+   * of every matched event, its own self-loop included (RealityEngine_CI#1028,
+   * MACHINE_CONCEPT §1).
    */
   def transition(inputVector: Vector[Double],
                  matchAlgorithmOverride: Option[ComparatorType] = None
@@ -140,15 +143,14 @@ class RealityEvent(
       if (!isInitial) clearActive()
       (false, Nil, Nil, mr)
     } else {
-      val isFinal        = _outputVectors.nonEmpty
-      val isTransitional = !isInitial && !isFinal
-      if (isTransitional && _nextVectorIds.nonEmpty) clearActive()
+      // Read the chain before clearActive() drops it with the activation.
+      val chain = provenanceChain
+      if (!isInitial) clearActive()
       // Stamp the evidence chain onto the outputs as they leave, which is where
       // C++ stamps it too (`for (auto& o : stamped) o.provenance = chain`).
       // Doing it here rather than at construction means an output carries the
       // chain of the event that actually completed, not of the event it was
       // declared under.
-      val chain = provenanceChain
       (true, _nextVectorIds, _outputVectors.map(o => o.copy(provenance = chain)), mr)
     }
   }

@@ -552,9 +552,17 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
     // so a deterministic machine beats a generated source at any value
     // (criterion 5a) -- and otherwise by the writing machine's operator
     // (ARBITER_CONTRACT.md §4.4b, amended 2026-10-04, RealityEngine_CI#525).
+    // A don't-care the RE committed (SURFACE_SPEC 1.6.3) never reaches the
+    // ISRE: a cell no source wrote presents 0 (1.6.2).
+    var c = 0
+    while (c < outLen) {
+      if (out(c) == -1.0 && !sourceWrote(c)) out(c) = 0.0
+      c += 1
+    }
     val folds = Vector.newBuilder[Json]
+    // A don't-care OSRE cell abstains: the source's value stands (1.6.3).
     for ((cell, (machine, transformation)) <- osreFold.toVector.sortBy(_._1)
-         if cell >= 0 && cell < outLen && sourceWrote(cell)) {
+         if cell >= 0 && cell < outLen && sourceWrote(cell) && persistentVector(cell) != -1.0) {
       val s = out(cell)
       val o = persistentVector(cell)
       val (id, src) = writer(cell)

@@ -58,6 +58,7 @@ import com.realityengine.generated.agx054_yuma_co2_safety_compliance_officer.{Ma
 import com.realityengine.generated.agx055_yuma_facility_ai_synthesis_bridge.{MachineSpec => AGX055YumaFacilityAiSynthesisBridgeSpec}
 import com.realityengine.generated.aicapacitythrottler.{MachineSpec => AICapacityThrottlerSpec}
 import com.realityengine.generated.aicoolingregulator.{MachineSpec => AICoolingRegulatorSpec}
+import com.realityengine.generated.aidocumentreviewworkflow.{MachineSpec => AIDocumentReviewWorkflowSpec}
 import com.realityengine.generated.aihardwareresilience.{MachineSpec => AIHardwareResilienceSpec}
 import com.realityengine.generated.aimodelwellness.{MachineSpec => AIModelWellnessSpec}
 import com.realityengine.generated.aipowerefficiency.{MachineSpec => AIPowerEfficiencySpec}
@@ -1642,6 +1643,7 @@ object Machines {
     "AGX055_yuma-facility-ai-synthesis-bridge" -> AGX055YumaFacilityAiSynthesisBridgeSpec,
     "AICapacityThrottler" -> AICapacityThrottlerSpec,
     "AICoolingRegulator" -> AICoolingRegulatorSpec,
+    "AIDocumentReviewWorkflow" -> AIDocumentReviewWorkflowSpec,
     "AIHardwareResilience" -> AIHardwareResilienceSpec,
     "AIModelWellness" -> AIModelWellnessSpec,
     "AIPowerEfficiency" -> AIPowerEfficiencySpec,
