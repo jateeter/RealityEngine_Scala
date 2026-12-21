@@ -630,6 +630,11 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
     * return a vector larger than our current dimension if it has grown to fit
     * machines whose perceptualMapping extends past our initial allocation;
     * we grow to match so the next assembleVector covers the same range. */
+  def clearCloneBlock(offset: Int): Unit = synchronized {
+    (offset until offset+64).foreach { i => if(i<persistentVector.length)persistentVector(i)=0d }
+    osreFold = osreFold.filterNot {case (i,_)=>i>=offset && i<offset+64}
+  }
+
   def updateFromPerceptualSpace(ps: Vector[Double]): Unit = synchronized {
     if (ps.length > _vectorDimension) ensureCapacity(ps.length)
     var i = 0
