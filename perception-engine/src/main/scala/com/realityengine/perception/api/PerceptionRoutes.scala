@@ -6,7 +6,7 @@ import akka.http.scaladsl.server.Directives._
 import akka.http.scaladsl.server.{Directive0, Route}
 import akka.stream.Materializer
 import com.realityengine.perception.{MachineCorpus, VectorAggregator}
-import com.realityengine.perception.engine.{OsreFold, PerceptionEngine}
+import com.realityengine.perception.engine.{CloneComposition, OsreFold, PerceptionEngine}
 import com.realityengine.perception.metrics.SemanticMetrics
 import com.realityengine.perception.models._
 import com.realityengine.perception.models.PerceptionJsonCodecs._
@@ -934,9 +934,53 @@ class PerceptionRoutes(
       }.getOrElse(Json.Null)
     }
 
+  private var clonePrevious=Vector.empty[CloneComposition.Allocation]
+  private val cloneDefinitionCache=scala.collection.mutable.Map.empty[String,Vector[CloneComposition.Rule]]
+  private def cloneGet(path: String): Json = {
+    val response=basicRequest.get(sttp.model.Uri.unsafeParse(realityEngineUrl+path)).response(asString).send(sttpBackend)
+    if(!response.isSuccess)throw CloneComposition.Fault(502,s"clone lookup failed: ${response.code} $path")
+    io.circe.parser.parse(response.body.toOption.getOrElse("")).getOrElse(throw CloneComposition.Fault(502,"invalid clone response"))
+  }
+  private def liveClones(definitions: Boolean): Vector[CloneComposition.Allocation] = {
+    val cs=CloneComposition.allocations(cloneGet("/api/engine/clones"))
+    if (!definitions) return cs
+    val live=cs.map(_.key).toSet
+    engine.synchronized {cloneDefinitionCache.filterInPlace((k,_)=>live(k))}
+    val resolved=cs.map { c =>
+      engine.synchronized(cloneDefinitionCache.get(c.key)) match {
+        case Some(rules) => c.copy(rules=rules)
+        case None =>
+          val id=java.net.URLEncoder.encode(c.id,"UTF-8").replace("+","%20")
+          val data=cloneGet(s"/api/machines/$id/export")
+          val loaded=CloneComposition.withRules(c,data.hcursor.downField("machine").focus.filter(_.isObject).getOrElse(data))
+          engine.synchronized {cloneDefinitionCache.update(c.key,loaded.rules)}
+          loaded
+      }
+    }
+    resolved
+  }
+  private def cloneResolved(body: Json): Either[(StatusCode,String),(Json,CompletionResolution.Target)] = try {
+    val routed=if(body.hcursor.downField("cloneId").succeeded || body.hcursor.downField("generation").succeeded) {
+      val cs=liveClones(false);val b=CloneComposition.completion(body,cs)
+      b
+    }else body
+    resolveCompletion(routed).left.map(e=>(StatusCodes.NotFound,e)).map(t=>(routed,t))
+  } catch {
+    case e: CloneComposition.Fault => Left((StatusCode.int2StatusCode(e.status),e.message))
+    case e: Exception => Left((StatusCodes.BadGateway,s"clone lookup failed: ${e.getMessage}"))
+  }
   def doPush(compact: Boolean = false, only: Option[Json] = None): Future[PushResult] = Future {
+    val clones=liveClones(true)
+
     val isre = com.realityengine.perception.isre.IsreRecorder.current
     val (vector, isreCells, isreFolds) = engine.synchronized {
+      val live=clones.map(_.key).toSet;val prior=clonePrevious.map(_.key).toSet
+      engine.getSources.foreach {
+        case src: SensorSourceConfig if src.sensorId.startsWith("clone-completion:") && !live(src.sensorId.stripPrefix("clone-completion:")) => engine.removeSource(src.id)
+        case _ =>
+      }
+      (clonePrevious++clones).filter(c=> !live(c.key) || !prior(c.key)).foreach(c=>engine.clearCloneBlock(c.block))
+
       // The push is the transition: record what this assembly resolved. A read
       // of /api/state assembles too, and must not count (§4.4b).
       val v = engine.assembleVector()
@@ -948,6 +992,7 @@ class PerceptionRoutes(
 
     val bodyJson = Json.obj(
       "vector"                 -> vector.asJson,
+      "cloneGenerations" -> CloneComposition.generations(clones),
       "matchAlgorithm"         -> algoStr.asJson,
       "includeMachineResults"  -> true.asJson,
       "includePerceptualSpace" -> true.asJson,
@@ -1020,7 +1065,8 @@ class PerceptionRoutes(
           case Right(ps) if ps.nonEmpty =>
             val machineResults = parsed.hcursor.downField("machineResults").focus.getOrElse(Json.Null)
             val nextPs         = VectorAggregator.aggregate(ps, machineResults)
-            engine.updateFromPerceptualSpace(nextPs)
+            engine.updateFromPerceptualSpace(CloneComposition.fold(nextPs,clones))
+            engine.synchronized {clonePrevious=clones}
           case _ =>
         }
         // The OSRE cells this push produced, read before the reply is narrowed
@@ -1103,7 +1149,9 @@ class PerceptionRoutes(
         broadcast(Json.obj("type" -> "push-result".asJson).deepMerge(encodePushResult(result)))
         result
     }
-  }(system.dispatchers.lookup("blocking-io-dispatcher"))
+  }(system.dispatchers.lookup("blocking-io-dispatcher")).recover {
+    case e: Exception => PushResult(success=false,step=None,timestamp=System.currentTimeMillis(),globalStep=engine.globalStep,error=Some(e.getMessage))
+  }(system.dispatcher)
 
   // ── Broadcast helpers ─────────────────────────────────────────────────────
 
@@ -1657,10 +1705,10 @@ class PerceptionRoutes(
     },
     path("api" / "integrations" / "completions") {
       post { entity(as[Json]) { body =>
-        resolveCompletion(body) match {
-          case Left(err) =>
-            complete(StatusCodes.NotFound -> Json.obj("error" -> err.asJson))
-          case Right(target) =>
+        cloneResolved(body) match {
+          case Left((status,err)) =>
+            complete(status -> Json.obj("error" -> err.asJson))
+          case Right((body,target)) =>
             // The record ingestResolved returns is what the Ollama and OpenAI
             // dispatch routes embed; this route answers with the completion
             // envelope C++ and LSP return (RealityEngine_Scala#162).

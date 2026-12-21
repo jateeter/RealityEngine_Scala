@@ -176,6 +176,7 @@ class Routes(
   // changed only under cloneLock, with the machine registration they go with.
   private val cloneSpace = new CloneSpace()
   private val cloneLock  = new Object
+  private case class CloneSnapshotFault(status: StatusCode, message: String) extends RuntimeException(message)
   // The id this engine instance was launched as (INSTANCE_ID, e.g. scala-1): the
   // middle segment of every clone id. Without it nothing can be cloned.
   private val engineInstance = sys.env.getOrElse("INSTANCE_ID", "")
@@ -2631,10 +2632,21 @@ class Routes(
         } } },
 
         // Perceive (Perception Engine push endpoint)
-        path("perceive") { post { entity(as[Json]) { body =>
+        path("perceive") { post {
+          handleExceptions(akka.http.scaladsl.server.ExceptionHandler {
+            case e: CloneSnapshotFault => complete(e.status -> Json.obj("error" -> Json.fromString(e.message)))
+          }) { entity(as[Json]) { body =>
           val vec      = body.hcursor.downField("vector").as[Vector[Double]].getOrElse(Vector.empty)
           val matchOvr = body.hcursor.get[String]("matchAlgorithmOverride").toOption.map(ComparatorType.fromString)
-          val step     = spaceRuntime.processImmediate(vec, matchOvr)
+          val step = cloneLock.synchronized {
+            body.hcursor.downField("cloneGenerations").focus.foreach { snapshot =>
+              val g=snapshot.asObject.getOrElse(throw CloneSnapshotFault(StatusCodes.BadRequest,"invalid clone generation snapshot"))
+              val live=cloneSpace.live
+              if(g.size != live.size || live.exists(c=>g(c.cloneId).flatMap(_.asNumber).map(_.toDouble) != Some(c.generation.toDouble)))
+                throw CloneSnapshotFault(StatusCodes.Conflict,"stale clone generation snapshot")
+            }
+            spaceRuntime.processImmediate(vec,matchOvr)
+          }
           // No shadow copy of the space is kept in step with this call. The
           // engine's own PerceptionEngine holds a second PerceptualSpace, and
           // this line — plus an onStepComplete hook doing the same thing on
@@ -2653,7 +2665,7 @@ class Routes(
           // The SSE hub above gets the whole step: subscribers asked for
           // everything by subscribing. Only the caller's response is narrowed.
           complete(withStepClock(trimStepJson(selectStepSubset(step, body).asJson, body), step.stepNumber.toLong))
-        } } },
+        } } } },
 
         // ── /api/engine/config — one pathway for every runtime control ────
         //
