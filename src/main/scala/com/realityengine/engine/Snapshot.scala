@@ -53,7 +53,7 @@ object Snapshot {
       // the first step after it: every machine at its initial events.
       if (steps.isEmpty && !baseSet) { base = machines.toList.flatMap(initialActivesOf); baseSet = true }
       steps += Retained(step, instance, lamport, isre, osre,
-        sim.mergeBatch.map(op => Op(op.machineName, op.region, op.values.toVector)), allActives(machines))
+        sim.mergeBatch.filterNot(_.hold).map(op => Op(op.machineName, op.region, op.values.toVector)), allActives(machines))
       while (steps.size > math.max(1, limit)) { base = steps.head.after; steps.remove(0) }
     }
     def newest: Option[Long] = steps.lastOption.map(_.step)

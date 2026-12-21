@@ -46,6 +46,10 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   // Keyed by "producerMachineId|producerSequenceId" → list of subscribers.
   private var eventBusSubscriptions: Map[String, List[ComposeSubscription]] = Map.empty
   private var latchedEventBits:      Set[Int]                               = Set.empty
+  // Output cells each machine has presented since the last reset, by
+  // (machine id, region offset) (SURFACE_SPEC "Latched and single-shot
+  // outputs", 1.6.3).
+  private var heldOutputs:           Map[(String, Int), HeldRegion]         = Map.empty
 
   // Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md
   // GET|PUT /api/engine/failsafe, POST /api/engine/failsafe/activate|release).
@@ -590,6 +594,10 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     for (m <- machines.values if scope.contains(m.name); s <- m.getAllSequences; ev <- s.getAllVectors) {
       ev.clearActive(); ev.clearWasJustMatched()
     }
+    // A restore clears the held output cells of the machines it restores, as
+    // it clears their active lists (SURFACE_SPEC 1.6.3).
+    val restoredIds = machines.values.filter(m => scope.contains(m.name)).map(_.id).toSet
+    heldOutputs = heldOutputs.filterNot { case ((id, _), _) => restoredIds.contains(id) }
     val byName = machines.values.map(m => m.name -> m).toMap
     for (a <- after if scope.contains(a.machine); m <- byName.get(a.machine); s <- m.getSequence(a.sequence);
          ev <- s.getVector(a.event)) {
@@ -753,6 +761,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     // trajectory histories are compared by it (RealityEngine_CI#148).
     immediateStepCount = 0
     latchedEventBits = Set.empty
+    heldOutputs = Map.empty
     resetFailSafeActive()
     machines.values.foreach(_.reset())
   }
@@ -806,6 +815,11 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     // read rather than an approximation of it. The arbitration feedback from
     // step n-1 is already merged in; the gap between this and the seed is what
     // arbitration did.
+    // A -1 the previous commit left is a don't-care output cell, never an
+    // input: the ISRE reads it as 0 (SURFACE_SPEC 1.6.2, 1.6.3).
+    perceptualSpace.getPerceptualVector.zipWithIndex.foreach { case (v, i) =>
+      if (v == -1.0) perceptualSpace.updateRegion(i, Vector(0.0))
+    }
     val isre = sparseTrajectory(stepNum, perceptualSpace.getPerceptualVector)
     tickStepPhase(0)                                    // B1: ISRE captured
 
@@ -828,6 +842,14 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     val contributions     = scala.collection.mutable.ListBuffer.empty[Arbiter.Contribution]
     val firedSequences    = scala.collection.mutable.ListBuffer.empty[(String, String)]
     val mergeOps          = scala.collection.mutable.ListBuffer.empty[MergeOperation]
+    // Per (machine, region), the cells a latched final event wrote (1.6.3).
+    val latchedWrites     = scala.collection.mutable.Map.empty[(String, Int), Vector[Boolean]]
+    def noteLatched(machine: Machine, offset: Int, sequenceId: String, out: OutputVector): Unit =
+      if (machine.outputLatched(sequenceId, out.provenance.lastOption.getOrElse(""))) {
+        val key   = (machine.id, offset)
+        val cells = latchedWrites.getOrElse(key, Vector.empty).padTo(out.vector.length, false)
+        latchedWrites(key) = cells.zipWithIndex.map { case (b, i) => b || (i < out.vector.length && out.vector(i) != -1.0) }
+      }
 
     // Composition, in parallel (RealityEngine_CI#375). Every machine composes its
     // Reality Event from ISRE(n) at once, each as a Future on its own machine;
@@ -898,6 +920,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
             values      = folded,
             provenance  = outs.flatMap(_._2.provenance).distinct)
           mergeOps += busOp
+          outs.foreach { case (seqId, ov) => noteLatched(machine, out.offset, seqId, ov) }
           var i = 0
           while (i < folded.length && i < out.length) {
             contributions += Arbiter.Contribution(
@@ -1017,6 +1040,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
           deprecation = deprecation
         )
         mergeOps += op
+        contributors.foreach { case (seqId, ov) => noteLatched(machine, mapping.output.offset, seqId, ov) }
 
         coverageRegistry.foreach { reg =>
           // The joined decision, recorded ONCE per operation (§3). Its totals
@@ -1088,6 +1112,34 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       )
     }
 
+    // Latched and single-shot outputs (SURFACE_SPEC 1.6.3): a presentation
+    // replaces what its region held; a region not presented now holds its
+    // latched cells through a hold entry, and its other cells hold -1.
+    val presented = mergeOps.map(op => (op.machineId, op.region.offset)).toSet
+    mergeOps.foreach { op =>
+      val lw = latchedWrites.getOrElse((op.machineId, op.region.offset), Vector.empty)
+      heldOutputs += (op.machineId, op.region.offset) -> HeldRegion(op.machineName, op.outputMergeTransformation,
+        op.region, op.values, op.values.indices.map(i => op.values(i) != -1.0 && i < lw.length && lw(i)).toVector)
+    }
+    heldOutputs = heldOutputs.filter { case ((id, _), _) => machines.contains(id) }
+    val dontCare = scala.collection.mutable.ListBuffer.empty[Int]
+    for (((id, offset), h) <- heldOutputs.toList.sortBy(_._1) if !presented.contains((id, offset))) {
+      val values = h.values.indices.map(i => if (h.latched(i)) h.values(i) else -1.0).toVector
+      heldOutputs += (id, offset) -> h.copy(values = values)
+      if (h.latched.contains(true)) {
+        mergeOps += MergeOperation(region = h.region, machineId = id, machineName = h.machineName,
+          outputMergeTransformation = h.outputMergeTransformation, sequenceIds = Nil, values = values,
+          provenance = Nil, hold = true)
+        var i = 0
+        while (i < values.length && i < h.region.length) {
+          contributions += Arbiter.Contribution(
+            cell = offset + i, value = values(i), provider = "machine", originId = id,
+            cesId = None, outputVectorId = None, ragStatusCode = None)
+          i += 1
+        }
+      } else dontCare ++= values.indices.map(offset + _)
+    }
+
     // Phase 3: RESOLVE then COMMIT.
     //
     // Cells never interact, so the resolve is sharded across cell groups and
@@ -1137,6 +1189,14 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       if (value != 0.0) osreCells += TrajectoryCell(cell, value)
       rec.foreach(records += _)
     })
+    // An unlatched cell no entry wrote at this step holds the don't-care
+    // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
+    dontCare.foreach { cell =>
+      if (!byCell.contains(cell) && cell >= 0 && cell < perceptualSpace.getPerceptualVector.length) {
+        perceptualSpace.updateRegion(cell, Vector(-1.0))
+        osreCells += TrajectoryCell(cell, -1.0)
+      }
+    }
     val finalOsreCells = applyFailSafeOnCommit(stepNum, osreCells.toList.sortBy(_.index))
     val osre = TrajectoryEntry(stepNum, perceptualSpace.getPerceptualVector.length,
                                finalOsreCells)
