@@ -365,10 +365,10 @@ class RealityEngine(
     *   route reported one dimension and decided on another.
     */
   def processAcrossMachines(inputVector: Vector[Double],
-                            spaceDimension: Int): Future[List[OutputVector]] = {
+                            spaceDimension: Int): Future[List[(OutputVector, Option[Vector[Double]])]] = {
     val snapshot = getAllMachines
     val universal = inputVector.length == spaceDimension
-    val asks: List[Future[Option[OutputVector]]] =
+    val asks: List[Future[Option[(OutputVector, Option[Vector[Double]])]]] =
       snapshot.flatMap { machine =>
         val applied = if (universal) machineSlice(machine, inputVector) else inputVector
         machineActors.get(machine.id).map { actor =>
@@ -376,7 +376,7 @@ class RealityEngine(
             .mapTo[MachineActor.ProcessInputResult]
             .map { pr =>
               coverage.record(machine, pr.result)
-              pr.result.machineOutput
+              pr.result.machineOutput.map(mo => (mo, pr.result.mergedOutput))
             }
         }
       }
