@@ -127,11 +127,12 @@ class OutputArbiter(private var rule: ArbiterRule = ArbiterRule.AND) {
     // null from the rest (RealityEngine_CI#410). Taken from `outputs.head`,
     // matching the representative whose vector is used.
     OutputVector(
-      id         = s"machine-output-${System.currentTimeMillis()}-${UUID.randomUUID().toString.take(8)}",
-      vector     = outputs.head.vector,
-      metadata   = meta,
-      timestamp  = System.currentTimeMillis(),
-      provenance = outputs.head.provenance
+      id              = s"machine-output-${System.currentTimeMillis()}-${UUID.randomUUID().toString.take(8)}",
+      vector          = outputs.head.vector,
+      metadata        = meta,
+      timestamp       = System.currentTimeMillis(),
+      provenance      = outputs.head.provenance,
+      assertedOutputs = outputs.map(o => AssertedOutputMember(o.id, o.vector, o.provenance))
     )
   }
 }

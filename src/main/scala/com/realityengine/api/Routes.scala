@@ -327,17 +327,35 @@ class Routes(
     * runtime's `OutputVector` carried no chain; it carries one now, so the key
     * reports the evidence rather than its own absence.
     */
-  private def engineOutputJson(ov: OutputVector): Json = Json.obj(
-    "id"         -> Json.fromString(ov.id),
-    "vector"     -> Json.arr(ov.vector.map(Json.fromDoubleOrNull): _*),
-    "metadata"   -> Json.fromFields(ov.metadata.toSeq),
-    "timestamp"  -> Json.fromLong(ov.timestamp),
-    // The evidence chain, no longer a hardcoded empty array. The model gap the
-    // comment above called "tracked separately" is filled: `OutputVector` now
-    // carries `provenance`, stamped at `transition` from the same
-    // `provenanceChain` C++ uses (RealityEngine_CI#410).
-    "provenance" -> Json.arr(ov.provenance.map(Json.fromString): _*)
-  )
+  private def engineOutputJson(entry: (OutputVector, Option[Vector[Double]])): Json = {
+    val (ov, merged) = entry
+    val base = List(
+      "id"         -> Json.fromString(ov.id),
+      "vector"     -> Json.arr(ov.vector.map(Json.fromDoubleOrNull): _*),
+      "metadata"   -> Json.fromFields(ov.metadata.toSeq),
+      "timestamp"  -> Json.fromLong(ov.timestamp),
+      // The evidence chain, no longer a hardcoded empty array. The model gap the
+      // comment above called "tracked separately" is filled: `OutputVector` now
+      // carries `provenance`, stamped at `transition` from the same
+      // `provenanceChain` C++ uses (RealityEngine_CI#410).
+      "provenance" -> Json.arr(ov.provenance.map(Json.fromString): _*)
+    )
+    val withAsserted =
+      if (ov.assertedOutputs.nonEmpty)
+        base :+ ("assertedOutputs" -> Json.arr(ov.assertedOutputs.map { m =>
+          Json.obj(
+            "outputVectorId" -> Json.fromString(m.outputVectorId),
+            "vector"         -> Json.arr(m.vector.map(Json.fromDoubleOrNull): _*),
+            "provenance"     -> Json.arr(m.provenance.map(Json.fromString): _*)
+          )
+        }: _*))
+      else base
+    val mergedJson = merged match {
+      case Some(v) => Json.arr(v.map(Json.fromDoubleOrNull): _*)
+      case None    => Json.Null
+    }
+    Json.fromFields(withAsserted :+ ("mergedOutput" -> mergedJson))
+  }
 
   private def recordEngineHistory(item: Json): Unit = {
     engineHistory.addFirst(item)
