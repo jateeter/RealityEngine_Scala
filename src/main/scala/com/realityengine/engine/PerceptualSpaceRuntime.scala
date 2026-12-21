@@ -1214,7 +1214,8 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     })
     // An unlatched cell no entry wrote at this step holds the don't-care
     // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
-    dontCare.foreach { cell =>
+    // Once per cell: two machines presenting into one region both name it (#1108).
+    dontCare.distinct.foreach { cell =>
       if (!byCell.contains(cell) && cell >= 0 && cell < perceptualSpace.getPerceptualVector.length) {
         perceptualSpace.updateRegion(cell, Vector(-1.0))
         osreCells += TrajectoryCell(cell, -1.0)
