@@ -46,14 +46,15 @@ class KlineSpec extends AnyFlatSpec with Matchers {
 
   private def find(recs: Seq[Json], machine: String, outcome: String, openStep: Long): Option[Json] = recs.find { r =>
     val c = r.hcursor
-    c.downField("focal").get[String]("machine").contains(machine) && c.get[String]("outcome").contains(outcome) &&
+    !c.get[String]("kind").contains("splice") && c.downField("focal").get[String]("machine").contains(machine) && c.get[String]("outcome").contains(outcome) &&
       c.downField("open").get[Long]("step").contains(openStep)
   }
   private def path(r: Json): Seq[String] =
     r.hcursor.get[Vector[Json]]("path").getOrElse(Vector.empty).map(p => s"${p.hcursor.get[String]("event").getOrElse("")}@${p.hcursor.get[Long]("step").getOrElse(-1L)}")
 
   private def ev(id: String, values: Seq[Int], initial: Boolean, next: Seq[String], out: Seq[Int] = Nil): String = {
-    val els = values.map(v => s"""{"value":$v,"threshold":0.5}""").mkString(",")
+    // A don't-care is a bare {"value":-1}: a threshold beside it is refused.
+    val els = values.map(v => if (v == -1) """{"value":-1}""" else s"""{"value":$v,"threshold":0.5}""").mkString(",")
     val nx = if (next.isEmpty) "" else next.map(n => s""""$n"""").mkString(""","nextEventIds":[""", ",", "]")
     val o = if (out.isEmpty) "" else s""","outputEvents":[{"id":"$id-out","vector":[${out.mkString(",")}]}]"""
     s"""{"id":"$id","elements":[$els],"isInitial":$initial$nx$o}"""
@@ -71,15 +72,21 @@ class KlineSpec extends AnyFlatSpec with Matchers {
       val rep = c.get[Long]("repeat").getOrElse(0L)
       s"${c.get[String]("event").getOrElse("")}@${c.get[Long]("step").getOrElse(-1L)}" + (if (rep > 0) s"x${rep + 1}" else "")
     }
+  /** The splice from K-line `from` into K-line `into` (SURFACE_SPEC "Splices"). */
+  private def findSplice(recs: Seq[Json], from: Json, into: Json): Option[Json] = recs.find { r =>
+    at(r, "kind") == Json.fromString("splice") && at(r, "splice", "from", "kline") == from && at(r, "splice", "into", "kline") == into
+  }
+  private def withDomain(json: String, domain: String): String =
+    json.replace(""""description":"kline test",""", s""""description":"kline test","metadata":{"domain":"$domain"},""")
   private def at(j: Json, keys: String*): Json = keys.foldLeft(j)((x, k) => x.hcursor.downField(k).focus.getOrElse(Json.Null))
 
-  "A re-kline/2 record" should "carry kind, opening, chain, window and interest" in {
+  "A re-kline/3 record" should "carry kind, opening, window and interest" in {
     val r = new Rig(Seq(linear))
     r.step(0 -> 1); r.step(1 -> 1); r.step(0 -> 1, 1 -> 1)
     val c = find(r.records, "Linear", "completed", 0).get
-    at(c, "format") shouldBe Json.fromString("re-kline/2")
+    at(c, "format") shouldBe Json.fromString("re-kline/3")
     at(c, "open", "reason") shouldBe Json.fromString("departure")
-    at(c, "chain") shouldBe at(c, "id")
+    c.hcursor.downField("chain").succeeded shouldBe false  // retired (RealityEngine_CI#1103)
     at(c, "window", "maxSpan") shouldBe Json.fromInt(256)
     at(c, "interest", "rest") shouldBe Json.Null
     Kline.jcs(at(c, "interest", "isre")) shouldBe "[[1,2],[2,1]]"
@@ -129,32 +136,88 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     at(w, "window", "maxSpan") shouldBe Json.fromInt(3)
     at(c, "outcome") shouldBe Json.fromString("completed")
     at(c, "continues") shouldBe at(w, "id")
-    at(c, "chain") shouldBe at(w, "chain")
     Kline.jcs(at(c, "activeBefore")) shouldBe Kline.jcs(at(w, "activeAfter"))
     at(c, "window", "maxSpan") shouldBe Json.fromInt(100)
     at(c, "interest", "rest") shouldBe Json.fromLong(2)
   }
 
-  "A chain" should "join RS2 to RS1, close RS1 fed-back, and root a feedback K-line" in {
+  "Splices" should "run RS1 into RS2, and RS2 back into RS1, closing nothing (RealityEngine_CI#1103)" in {
     val r = new Rig(Seq(
       machineAt("RS1", 0, 2, 2, 1, "rs1", Seq(ev("a", Seq(1, 0), true, Seq("b")), ev("b", Seq(1, 0), false, Seq("b", "c"), Seq(1)),
         ev("c", Seq(0, 1), false, Nil, Seq(0)))),
       machineAt("RS2", 2, 1, 1, 1, "rs2", Seq(ev("a2", Seq(1), true, Seq("b2")), ev("b2", Seq(1), false, Nil, Seq(1))))))
-    r.step(0 -> 1); r.step(0 -> 1); r.step(0 -> 1, 2 -> 1); r.step(0 -> 1, 2 -> 1); r.step(0 -> 1, 2 -> 1); r.step(0 -> 1, 2 -> 1)
-    r.step(1 -> 1)
-    val x = find(r.records, "RS1", "fed-back", 0).get
-    val y = find(r.records, "RS2", "completed", 2).get
-    val z = findReason(r.records, "RS1", "feedback", 5).get
+    r.step(0 -> 1)          // 0: RS1 departs (X)
+    r.step(0 -> 1)          // 1: X's milestone b writes cell 2 = 1
+    r.step(0 -> 1, 2 -> 1)  // 2: RS2 departs on a2 (Y): X splices into Y
+    r.step(0 -> 1, 2 -> 1)  // 3: Y completes on b2, writing cell 1 = 1
+    r.step(1 -> 1)          // 4: X's c reads cell 1: Y splices into X
+    val recs = r.records
+    val x = find(recs, "RS1", "completed", 0).get
+    val y = find(recs, "RS2", "completed", 2).get
     at(x, "close", "step") shouldBe Json.fromLong(4)
-    at(y, "chain") shouldBe at(x, "id")
-    at(y, "fedBy") shouldBe Json.arr(at(x, "id"))
-    // z holds b at step 5; b no longer stays Active by matching
-    // (RealityEngine_CI#1028), so the c at step 6 belongs to an earlier
-    // K-line's path and z is subsumed.
-    at(z, "outcome") shouldBe Json.fromString("subsumed")
-    at(z, "continues") shouldBe at(x, "id")
-    at(z, "chain") shouldBe at(z, "id")
-    at(z, "fedBy") shouldBe Json.arr(at(y, "id"))
+    at(y, "close", "step") shouldBe Json.fromLong(3)
+    recs.foreach { rec =>
+      at(rec, "outcome") should not be Json.fromString("fed-back")
+      at(rec, "open", "reason") should not be Json.fromString("feedback")
+    }
+    val xy = findSplice(recs, at(x, "id"), at(y, "id")).get
+    at(xy, "format") shouldBe Json.fromString("re-kline/3")
+    at(xy, "outcome") shouldBe Json.fromString("completed")
+    at(xy, "splice", "step") shouldBe Json.fromLong(2)
+    Kline.jcs(at(xy, "splice", "cells")) shouldBe "[[2,1]]"
+    at(xy, "open", "step") shouldBe Json.fromLong(0)
+    at(xy, "open", "reason") shouldBe Json.fromString("splice")
+    at(xy, "close", "step") shouldBe Json.fromLong(3)
+    path(xy) shouldBe Seq("a@0", "b@1", "a2@2", "b2@3")
+    at(xy, "focal", "machine") shouldBe Json.fromString("RS2")
+    at(xy, "splice", "change") shouldBe Json.fromString("machine")
+    at(xy, "splice", "from", "machine") shouldBe Json.fromString("RS1")
+    at(xy, "splice", "from", "sequence") shouldBe Json.fromString("rs1")
+    at(xy, "splice", "into", "machine") shouldBe Json.fromString("RS2")
+    at(xy, "splice", "into", "sequence") shouldBe Json.fromString("rs2")
+    at(xy, "splice", "from", "domain") shouldBe Json.Null
+    at(xy, "splice", "into", "domain") shouldBe Json.Null
+    val yx = findSplice(recs, at(y, "id"), at(x, "id")).get
+    at(yx, "splice", "step") shouldBe Json.fromLong(4)
+    Kline.jcs(at(yx, "splice", "cells")) shouldBe "[[1,1]]"
+    path(yx) shouldBe Seq("a2@2", "b2@3", "c@4")
+    at(yx, "open", "step") shouldBe Json.fromLong(2)
+    at(yx, "close", "step") shouldBe Json.fromLong(4)
+    // The splices mutated neither.
+    x.hcursor.downField("splice").succeeded shouldBe false
+    y.hcursor.downField("splice").succeeded shouldBe false
+    path(x).head shouldBe "a@0"
+    path(x).last shouldBe "c@4"
+  }
+
+  they should "name the machine change at the splice point: sequence (owner, 2026-12-20)" in {
+    val two = s"""{"version":"1.0.0","machine":{"name":"Two","description":"kline test","metadata":{"domain":"alpha"},"arbiterRule":"PASSTHROUGH","matchAlgorithm":"gte","perceptualMapping":{"input":{"offset":10,"length":2},"output":{"offset":11,"length":1}},"sequences":[{"id":"p","name":"p","events":[${ev("p1", Seq(1, -1), true, Seq("p2"))},${ev("p2", Seq(1, -1), false, Nil, Seq(1))}]},{"id":"q","name":"q","events":[${ev("q1", Seq(-1, 1), true, Seq("q2"))},${ev("q2", Seq(-1, 1), false, Nil, Seq(1))}]}]}}"""
+    val r = new Rig(Seq(two))
+    r.step(10 -> 1); r.step(10 -> 1); r.step(11 -> 1); r.step(11 -> 1)
+    val recs = r.records
+    val pk = find(recs, "Two", "completed", 0).get
+    val qk = find(recs, "Two", "completed", 2).get
+    val sp = findSplice(recs, at(pk, "id"), at(qk, "id")).get
+    at(sp, "splice", "change") shouldBe Json.fromString("sequence")
+    at(sp, "splice", "from", "sequence") shouldBe Json.fromString("p")
+    at(sp, "splice", "into", "sequence") shouldBe Json.fromString("q")
+    at(sp, "splice", "from", "domain") shouldBe Json.fromString("alpha")
+    at(sp, "splice", "into", "domain") shouldBe Json.fromString("alpha")
+    path(sp) shouldBe Seq("p1@0", "p2@1", "q1@2", "q2@3")
+  }
+
+  they should "name the machine change at the splice point: domain" in {
+    val r = new Rig(Seq(
+      withDomain(machineAt("D1", 20, 1, 21, 1, "d1", Seq(ev("d1a", Seq(1), true, Seq("d1b")), ev("d1b", Seq(1), false, Nil, Seq(1)))), "alpha"),
+      withDomain(machineAt("D2", 21, 1, 22, 1, "d2", Seq(ev("d2a", Seq(1), true, Seq("d2b")), ev("d2b", Seq(1), false, Nil, Seq(1)))), "beta")))
+    r.step(20 -> 1); r.step(20 -> 1); r.step(21 -> 1); r.step(21 -> 1)
+    val recs = r.records
+    val a = find(recs, "D1", "completed", 0).get
+    val b = find(recs, "D2", "completed", 2).get
+    val sp = findSplice(recs, at(a, "id"), at(b, "id")).get
+    at(sp, "splice", "change") shouldBe Json.fromString("domain")
+    at(sp, "splice", "from", "domain") shouldBe Json.fromString("alpha")
+    at(sp, "splice", "into", "domain") shouldBe Json.fromString("beta")
   }
 
   "Self-feed" should "be one member and one run" in {
@@ -163,7 +226,7 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     r.step(0 -> 1); r.step(0 -> 1, 1 -> 1); r.step(0 -> 1, 1 -> 1); r.step(0 -> 1, 1 -> 1); r.step()
     val c = find(r.records, "Self", "completed", 0).get
     runs(c) shouldBe Seq("s1@0", "s2@1x3", "s3@4")
-    at(c, "fedBy") shouldBe Json.arr()
+    r.records.exists(rec => at(rec, "kind") == Json.fromString("splice")) shouldBe false  // self-feed never splices
     r.records.length shouldBe 1
   }
 
@@ -209,12 +272,12 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     e.events shouldBe List("y")
   }
 
-  "An export" should "be a re-kline-bundle/2 carrying klineMaxSpan" in {
+  "An export" should "be a re-kline-bundle/3 carrying klineMaxSpan" in {
     val r = new Rig(Seq(linear))
     r.step(0 -> 1); r.step(1 -> 1); r.step(0 -> 1, 1 -> 1)
     val bundle = r.rt.klineExport(Set.empty, 0, Set.empty)
     val header = parse(bundle.takeWhile(_ != '\n')).toOption.get
-    at(header, "format") shouldBe Json.fromString("re-kline-bundle/2")
+    at(header, "format") shouldBe Json.fromString("re-kline-bundle/3")
     at(header, "controls", "klineMaxSpan") shouldBe Json.fromInt(256)
   }
 
