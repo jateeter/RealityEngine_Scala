@@ -8,7 +8,7 @@ object MachineSpec {
   val machineSlug  = "LSX060_ai-assisted-legal-operations-portfolio-learning-loop"
   val inputOffset  = 2515
   val inputLength  = 4
-  val outputOffset = 2435
+  val outputOffset = 2519
   val outputLength = 4
 }
 
