@@ -450,8 +450,8 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   def klineStats: io.circe.Json = klineRead(klines.stats)
   def klineGet(id: String): Option[io.circe.Json] = klineRead(klines.get(id))
   def klineList(outcome: Option[String], machine: Option[String], sequence: Option[String], since: Long, limit: Int,
-                kind: Option[String] = None, openReason: Option[String] = None, chain: Option[String] = None): io.circe.Json =
-    klineRead(klines.list(outcome, machine, sequence, since, limit, kind, openReason, chain))
+                kind: Option[String] = None, openReason: Option[String] = None): io.circe.Json =
+    klineRead(klines.list(outcome, machine, sequence, since, limit, kind, openReason))
   def klineExport(outcomes: Set[String], since: Long, machinesSel: Set[String]): String =
     klineRead(klines.exportBundle(outcomes, since, machinesSel))
   /** The participant clock itself: the routes apply the receive and send rules

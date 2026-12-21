@@ -2484,8 +2484,8 @@ class Routes(
         pathPrefix("klines") {
           concat(
             pathEndOrSingleSlash { get { parameters("outcome".?, "machine".?, "sequence".?, "since".?, "limit".?,
-                                                    "kind".?, "openReason".?, "chain".?) {
-              (outcome, machine, sequence, since, limit, kind, openReason, chain) =>
+                                                    "kind".?, "openReason".?) {
+              (outcome, machine, sequence, since, limit, kind, openReason) =>
                 def nonNegative(raw: Option[String], default: Long): Option[Long] = raw match {
                   case None | Some("") => Some(default)
                   case Some(r) if r.forall(_.isDigit) => r.toLongOption
@@ -2494,8 +2494,7 @@ class Routes(
                 (nonNegative(since, 0L), nonNegative(limit, 100L)) match {
                   case (Some(s), Some(l)) =>
                     complete(spaceRuntime.klineList(outcome.filter(_.nonEmpty), machine.filter(_.nonEmpty),
-                      sequence.filter(_.nonEmpty), s, l.toInt, kind.filter(_.nonEmpty), openReason.filter(_.nonEmpty),
-                      chain.filter(_.nonEmpty)))
+                      sequence.filter(_.nonEmpty), s, l.toInt, kind.filter(_.nonEmpty), openReason.filter(_.nonEmpty)))
                   case _ => complete(StatusCodes.BadRequest ->
                     Json.obj("error" -> Json.fromString("since and limit are non-negative integers")))
                 }
