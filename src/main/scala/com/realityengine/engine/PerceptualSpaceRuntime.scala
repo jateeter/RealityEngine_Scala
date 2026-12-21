@@ -51,6 +51,27 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
   // outputs", 1.6.3).
   private var heldOutputs:           Map[(String, Int), HeldRegion]         = Map.empty
 
+  /** The held output cells, for a snapshot's `heldAfter` (RealityEngine_CI#1108). */
+  def heldSnapshot: List[Snapshot.Held] = heldOutputs.toList.collect {
+    case ((id, _), h) if machines.contains(id) =>
+      Snapshot.Held(h.machineName, h.region,
+        h.values.indices.collect { case i if h.latched(i) => (h.region.offset + i, h.values(i)) }.toVector)
+  }
+
+  /** Installs `held` for the machines named in `names`. */
+  def restoreHeld(names: Set[String], held: List[Snapshot.Held]): Unit = {
+    val byName = machines.values.map(m => m.name -> m).toMap
+    for (h <- held if names.contains(h.machine) && h.region.length > 0; m <- byName.get(h.machine)) {
+      val values = Array.fill(h.region.length)(-1.0)
+      val latched = Array.fill(h.region.length)(false)
+      for ((c, v) <- h.latched; i = c - h.region.offset if i >= 0 && i < h.region.length) {
+        values(i) = v; latched(i) = true
+      }
+      heldOutputs += (m.id, h.region.offset) -> HeldRegion(h.machine, m.outputMergeTransformation, h.region,
+        values.toVector, latched.toVector)
+    }
+  }
+
   // Domain fail-safe vector (s_safe, GOV-R25; SURFACE_SPEC.md
   // GET|PUT /api/engine/failsafe, POST /api/engine/failsafe/activate|release).
   private var failSafeVector:          Map[Int, Double] = Map.empty
@@ -594,10 +615,12 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     for (m <- machines.values if scope.contains(m.name); s <- m.getAllSequences; ev <- s.getAllVectors) {
       ev.clearActive(); ev.clearWasJustMatched()
     }
-    // A restore clears the held output cells of the machines it restores, as
-    // it clears their active lists (SURFACE_SPEC 1.6.3).
+    // A restore replaces the held output cells of the machines it restores, as
+    // it replaces their active lists: the snapshot's `heldAfter` is
+    // re-instantiated (SURFACE_SPEC 1.6.3; RealityEngine_CI#1108).
     val restoredIds = machines.values.filter(m => scope.contains(m.name)).map(_.id).toSet
     heldOutputs = heldOutputs.filterNot { case ((id, _), _) => restoredIds.contains(id) }
+    restoreHeld(scope, Snapshot.parseHeld(kl.downField("heldAfter").focus.getOrElse(Json.Null)))
     val byName = machines.values.map(m => m.name -> m).toMap
     for (a <- after if scope.contains(a.machine); m <- byName.get(a.machine); s <- m.getSequence(a.sequence);
          ev <- s.getVector(a.event)) {
@@ -1191,7 +1214,8 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     })
     // An unlatched cell no entry wrote at this step holds the don't-care
     // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
-    dontCare.foreach { cell =>
+    // Once per cell: two machines presenting into one region both name it (#1108).
+    dontCare.distinct.foreach { cell =>
       if (!byCell.contains(cell) && cell >= 0 && cell < perceptualSpace.getPerceptualVector.length) {
         perceptualSpace.updateRegion(cell, Vector(-1.0))
         osreCells += TrajectoryCell(cell, -1.0)
@@ -1286,7 +1310,8 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     captureKlines(step, tick._2, sim, isre, osre)
     // Snapshot retention (#287): every retained step's active list,
     // contributions and clock, whether or not K-line capture is on.
-    snapshotRetention.onStep(step, clock.instance, tick._1, isre, osre, sim, machines.values, snapshotLimit)
+    snapshotRetention.onStep(step, clock.instance, tick._1, isre, osre, sim, machines.values, snapshotLimit,
+      heldSnapshot)
     tickStepPhase(3)                                    // B4: pair committed
     // The pair is committed: the step's completion point (#375).
     completedStep = step

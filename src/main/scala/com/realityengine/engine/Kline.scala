@@ -676,7 +676,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
           op.values.zipWithIndex.foreach { case (v, i) =>
             val c = op.region.offset + i
             if (i < op.region.length && v != -1.0 && c >= in.offset && c < in.offset + in.length &&
-                isreIn.get(c).contains(v) &&
+                isreIn.getOrElse(c, 0.0) == v &&  // a cell the ISRE does not list is 0 (#1108)
                 startHeld.exists(e => events.get(e).exists { ev =>
                   val idx = c - in.offset
                   idx < ev.getElements.length && !ev.getElements(idx).dontCare

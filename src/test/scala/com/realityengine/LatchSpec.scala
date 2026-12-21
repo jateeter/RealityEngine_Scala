@@ -1,6 +1,6 @@
 package com.realityengine
 
-import com.realityengine.engine.{Arbiter, PerceptualSpaceRuntime}
+import com.realityengine.engine.{Arbiter, Kline, PerceptualSpaceRuntime, Snapshot}
 import com.realityengine.models.{SimulationStep, TrajectoryCell}
 import com.realityengine.services.MachineLoader
 import org.scalatest.flatspec.AnyFlatSpec
@@ -62,6 +62,28 @@ class LatchSpec extends AnyFlatSpec with Matchers {
     rt.reset()
     val s3 = rt.processImmediate(input(0.0))
     (holds(s3), s3.perceptualSpace(10)) shouldBe ((0, 0.0))
+  }
+
+  "a snapshot" should "keep the held cells, and a restore re-instantiate them (#1108)" in {
+    val rt = runtime(T)
+    rt.processImmediate(input(1.0))
+    val json = Snapshot.heldJson(rt.heldSnapshot)
+    Kline.jcs(json) shouldBe """[{"latched":[[10,1],[11,0]],"machine":"L","region":{"length":2,"offset":10}}]"""
+    rt.reset()
+    rt.restoreHeld(Set("other"), Snapshot.parseHeld(json))
+    rt.heldSnapshot shouldBe empty
+    rt.restoreHeld(Set("L"), Snapshot.parseHeld(json))
+    val s1 = rt.processImmediate(input(0.0))
+    (holds(s1), s1.perceptualSpace(10), s1.perceptualSpace(11)) shouldBe ((1, 1.0, 0.0))
+
+    val single = runtime("")
+    single.processImmediate(input(1.0))
+    val held = Snapshot.parseHeld(Snapshot.heldJson(single.heldSnapshot))
+    single.reset()
+    single.restoreHeld(Set("L"), held)
+    val s2 = single.processImmediate(input(0.0))
+    s2.mergeBatch shouldBe empty
+    (s2.perceptualSpace(10), s2.perceptualSpace(11)) shouldBe ((-1.0, -1.0))
   }
 
   "the arbiter" should "read -1 as an abstention" in {

@@ -23,7 +23,33 @@ object Snapshot {
   /** A retained step. Its clock is the instance that committed it and its
     * lamport (RealityEngine_CI#904). */
   final case class Retained(step: Long, instance: String, lamport: Long, isre: TrajectoryEntry, osre: TrajectoryEntry,
-                            ops: Seq[Op], after: List[Active])
+                            ops: Seq[Op], after: List[Active], held: List[Held] = Nil)
+
+  /** A held output region (`heldAfter`, RealityEngine_CI#1108): a region the
+    * machine has presented into since the last reset, with its latched cells as
+    * absolute (cell, value) pairs; every other cell of the region holds -1. */
+  final case class Held(machine: String, region: RegionMapping, latched: Vector[(Int, Double)])
+
+  /** The canonical `heldAfter`: ordered by (machine bytes, region offset). */
+  def heldJson(held: List[Held]): Json = Json.arr(held.sortWith { (a, b) =>
+    if (a.machine != b.machine) bytesLess(a.machine, b.machine) else a.region.offset < b.region.offset
+  }.map(h => Json.obj(
+    "machine" -> Json.fromString(h.machine),
+    "region" -> Json.obj("offset" -> Json.fromInt(h.region.offset), "length" -> Json.fromInt(h.region.length)),
+    "latched" -> Json.arr(h.latched.sortBy(_._1).map { case (c, v) =>
+      Json.arr(Json.fromInt(c), Json.fromDoubleOrNull(v)) }: _*))): _*)
+
+  /** A snapshot's `heldAfter`, parsed; absent or malformed entries are skipped. */
+  def parseHeld(j: Json): List[Held] = j.asArray.getOrElse(Vector.empty).toList.flatMap { e =>
+    val c = e.hcursor
+    for {
+      m <- c.get[String]("machine").toOption
+      off <- c.downField("region").get[Int]("offset").toOption
+      len <- c.downField("region").get[Int]("length").toOption
+    } yield Held(m, RegionMapping(off, len), c.get[List[List[Double]]]("latched").getOrElse(Nil).collect {
+      case List(cell, v) => (cell.toInt, v)
+    }.toVector)
+  }
 
   /** What a restore re-established (#904): until the next step a capture
     * returns it, so restore then capture is an identity. Its clocks keep the
@@ -47,13 +73,14 @@ object Snapshot {
     }
     def restored: Option[RestorePoint] = restorePoint
     def onStep(step: Long, instance: String, lamport: Long, isre: TrajectoryEntry, osre: TrajectoryEntry,
-               sim: SimulationStep, machines: Iterable[Machine], limit: Int): Unit = {
+               sim: SimulationStep, machines: Iterable[Machine], limit: Int, held: List[Held] = Nil): Unit = {
       restorePoint = None
       // The reset hook runs before the machines reset, so the base is taken at
       // the first step after it: every machine at its initial events.
       if (steps.isEmpty && !baseSet) { base = machines.toList.flatMap(initialActivesOf); baseSet = true }
       steps += Retained(step, instance, lamport, isre, osre,
-        sim.mergeBatch.filterNot(_.hold).map(op => Op(op.machineName, op.region, op.values.toVector)), allActives(machines))
+        sim.mergeBatch.filterNot(_.hold).map(op => Op(op.machineName, op.region, op.values.toVector)), allActives(machines),
+        held)
       while (steps.size > math.max(1, limit)) { base = steps.head.after; steps.remove(0) }
     }
     def newest: Option[Long] = steps.lastOption.map(_.step)
@@ -141,6 +168,7 @@ object Snapshot {
         "activeBefore" -> activesJson(scoped(before)),
         "pairs" -> Json.arr(pairs: _*),
         "activeAfter" -> activesJson(scoped(r.at(to).get.after)),
+        "heldAfter" -> heldJson(r.at(to).get.held.filter(h => q.scope.forall(_.contains(h.machine)))),
         "sharedCells" -> Json.arr(shared.map(Json.fromInt): _*)),
       q.arbitration))
   }
