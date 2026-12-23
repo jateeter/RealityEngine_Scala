@@ -80,11 +80,27 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     json.replace(""""description":"kline test",""", s""""description":"kline test","metadata":{"domain":"$domain"},""")
   private def at(j: Json, keys: String*): Json = keys.foldLeft(j)((x, k) => x.hcursor.downField(k).focus.getOrElse(Json.Null))
 
-  "A re-kline/3 record" should "carry kind, opening, window and interest" in {
+  "A re-kline/4 record" should "carry heldBefore, the held output regions before it opened (RealityEngine_CI#1134)" in {
+    val r = new Rig(Seq(machine("One", 2, 12, "one", Seq(event("o0", Seq(1, 1), initial = true, Nil, output = true)))))
+    r.step(2 -> 1.0, 3 -> 1.0)  // 0: presents into [12,14), single-shot
+    r.step()                    // 1: the region is held, its cells -1
+    r.step(2 -> 1.0, 3 -> 1.0)  // 2: a new K-line, opened over the held region
+    val first = find(r.records, "One", "completed", 0).get
+    val second = find(r.records, "One", "completed", 2).get
+    at(first, "heldBefore") shouldBe Json.arr()
+    val held = at(second, "heldBefore").asArray.get
+    held.size shouldBe 1
+    at(held(0), "machine") shouldBe Json.fromString("One")
+    at(held(0), "region", "offset") shouldBe Json.fromInt(12)
+    at(held(0), "region", "length") shouldBe Json.fromInt(2)
+    at(held(0), "latched") shouldBe Json.arr()
+  }
+
+  "A re-kline/4 record" should "carry kind, opening, window and interest" in {
     val r = new Rig(Seq(linear))
     r.step(0 -> 1); r.step(1 -> 1); r.step(0 -> 1, 1 -> 1)
     val c = find(r.records, "Linear", "completed", 0).get
-    at(c, "format") shouldBe Json.fromString("re-kline/3")
+    at(c, "format") shouldBe Json.fromString("re-kline/4")
     at(c, "open", "reason") shouldBe Json.fromString("departure")
     c.hcursor.downField("chain").succeeded shouldBe false  // retired (RealityEngine_CI#1103)
     at(c, "window", "maxSpan") shouldBe Json.fromInt(256)
@@ -161,7 +177,7 @@ class KlineSpec extends AnyFlatSpec with Matchers {
       at(rec, "open", "reason") should not be Json.fromString("feedback")
     }
     val xy = findSplice(recs, at(x, "id"), at(y, "id")).get
-    at(xy, "format") shouldBe Json.fromString("re-kline/3")
+    at(xy, "format") shouldBe Json.fromString("re-kline/4")
     at(xy, "outcome") shouldBe Json.fromString("completed")
     at(xy, "splice", "step") shouldBe Json.fromLong(2)
     Kline.jcs(at(xy, "splice", "cells")) shouldBe "[[2,1]]"
@@ -272,12 +288,12 @@ class KlineSpec extends AnyFlatSpec with Matchers {
     e.events shouldBe List("y")
   }
 
-  "An export" should "be a re-kline-bundle/3 carrying klineMaxSpan" in {
+  "An export" should "be a re-kline-bundle/4 carrying klineMaxSpan" in {
     val r = new Rig(Seq(linear))
     r.step(0 -> 1); r.step(1 -> 1); r.step(0 -> 1, 1 -> 1)
     val bundle = r.rt.klineExport(Set.empty, 0, Set.empty)
     val header = parse(bundle.takeWhile(_ != '\n')).toOption.get
-    at(header, "format") shouldBe Json.fromString("re-kline-bundle/3")
+    at(header, "format") shouldBe Json.fromString("re-kline-bundle/4")
     at(header, "controls", "klineMaxSpan") shouldBe Json.fromInt(256)
   }
 

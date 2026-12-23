@@ -281,7 +281,7 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
   private def indexLine(raw: String, segment: String, offset: Long, line: Int): Unit = {
     val j = parse(raw).getOrElse(Json.Null)
     str(j, "format") match {
-      case f @ ("re-kline/1" | "re-kline/2" | "re-kline/3") =>
+      case f @ ("re-kline/1" | "re-kline/2" | "re-kline/3" | "re-kline/4") =>
         val c = j.hcursor
         val v2 = f != "re-kline/1"
         val id = str(j, "id")
@@ -346,7 +346,7 @@ final class KlineStore(val dir: Option[Path], val budgetName: String = "klineSto
 
   def append(out: Seq[Json], fingerprint: String, commit: Long): Unit = if (out.nonEmpty) {
     ensureLoaded()
-    val format = out.map(l => str(l, "format")).find(f => f == "re-kline/1" || f == "re-kline/2" || f == "re-kline/3").getOrElse("")
+    val format = out.map(l => str(l, "format")).find(f => f == "re-kline/1" || f == "re-kline/2" || f == "re-kline/3" || f == "re-kline/4").getOrElse("")
     val seg = activeSegment(fingerprint, commit, format)
     var offset = seg.bytes
     val raws = out.map { l => val r = jcs(l); val here = offset; offset += r.getBytes(UTF_8).length + 1; (r, here) }
@@ -520,6 +520,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     var refusedBy = ""
     var focalPairs = Vector.empty[Json]
     var focalActiveBefore: Json = Json.arr()
+    var focalHeldBefore: Json = Json.arr()
     // re-kline/2 (SURFACE_SPEC "Windows", "Readings that pin the rules")
     var reason = "departure"
     var rank = 3
@@ -549,6 +550,8 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     val changed = mutable.HashMap.empty[String, List[Active]]
     val asserted = mutable.HashMap.empty[(String, String), String]
     val regions = mutable.HashMap.empty[String, (RegionMapping, Option[RegionMapping])]
+    /** The held output regions after this step (re-kline/4, RealityEngine_CI#1134). */
+    var held: List[Snapshot.Held] = Nil
   }
   /** A continuation, opened at the start of the next step (reading 3). */
   final class Carry(val machine: String, val sequence: String, val reason: String, var continues: String,
@@ -569,21 +572,28 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
   private val closed = mutable.HashMap.empty[String, (String, String, Long, Long)]
   private val ring = mutable.ArrayBuffer.empty[StepRecord]
   private val baseline = mutable.HashMap.empty[String, List[Active]]
+  private var baselineHeld: List[Snapshot.Held] = Nil  // held before ring.head (#1134)
   private val current = mutable.HashMap.empty[String, List[Active]]
 
   private def recordFor(step: Long): Option[StepRecord] = ring.find(_.step == step)
   private def activeAt(machine: String, step: Long): List[Active] =
     ring.reverseIterator.filter(_.step <= step).collectFirst { case r if r.changed.contains(machine) => r.changed(machine) }
       .getOrElse(baseline.getOrElse(machine, Nil))
+  /** The held regions of `machines` after `step`: the newest ring record at or
+    * before it, else the state before the ring, as heldBefore (#1134). */
+  private def heldAt(machines: Set[String], step: Long): Json =
+    Snapshot.heldJson(ring.reverseIterator.find(_.step <= step).map(_.held).getOrElse(baselineHeld)
+      .filter(h => machines.contains(h.machine)))
 
   def openIds: Seq[String] = open.map(_.id) ++ sustain.map(_.id)
 
   /** The active lists capture starts from, read from the running machines when
     * capture starts mid-drive and after a restore, so a path already in flight
     * opens an `entry` K-line (SURFACE_SPEC "Windows", openings). */
-  def setBaseline(machines: Iterable[Machine]): Unit = {
+  def setBaseline(machines: Iterable[Machine], held: List[Snapshot.Held] = Nil): Unit = {
     beginIfPending()
     baseline.clear(); current.clear()
+    baselineHeld = held
     machines.foreach(m => baseline(m.name) = activesOf(m))
     baselineSet = true
   }
@@ -616,7 +626,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
   }
 
   def onStep(step: Long, commit: Long, sim: SimulationStep, machines: Iterable[Machine], isre: TrajectoryEntry,
-             osre: TrajectoryEntry, fp: String): Unit = if (capture) {
+             osre: TrajectoryEntry, fp: String, held: List[Snapshot.Held] = Nil): Unit = if (capture) {
     beginIfPending()
     fingerprint = fp
     val byName = mutable.TreeMap.empty[String, Machine](byBytes)
@@ -627,6 +637,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
 
     val rec = new StepRecord(step, commit, isre, osre,
       sim.mergeBatch.filterNot(_.hold).map(op => Op(op.machineName, op.region, op.values, op.sequenceIds)))
+    rec.held = held
     val beforeOf = mutable.HashMap.empty[String, List[Active]]
     byName.foreach { case (n, m) =>
       m.perceptualMapping.foreach(pm => rec.regions(n) = (pm.input, Some(pm.output)))
@@ -657,6 +668,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       k.reason = reason; k.rank = rankOf(reason); k.maxSpan = maxSpan
       recordFor(step - 1).foreach { r => k.rest = step - 1; k.restIn = cellsIn(r.isre, in); k.restOut = cellsIn(r.osre, out) }
       k.focalActiveBefore = activesJson(activeAt(name, step - 1))
+      k.focalHeldBefore = heldAt(Set(name), step - 1)
       k
     }
     // Splices (SURFACE_SPEC "Splices", RealityEngine_CI#1103). K_i, which
@@ -1016,6 +1028,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     var truncated = false
     var pairs: Json = Json.arr(k.focalPairs: _*)
     var activeBefore = k.focalActiveBefore
+    var heldBefore = k.focalHeldBefore
     var activeAfter: Json = Json.arr()
     var shared = List.empty[Int]
     val closeStep = num(close, "step")
@@ -1081,12 +1094,13 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
         if (ps.nonEmpty) pairs = Json.arr(ps: _*)
       }
       activeBefore = activesJson(scope.flatMap(n => activeAt(n, k.openStep - 1)))
+      heldBefore = heldAt(scope.toSet, k.openStep - 1)
       activeAfter = activesJson(scope.flatMap(n => activeAt(n, closeStep)))
     } else truncated = true
     val completed = outcome == "completed"
     def hist(h: mutable.TreeMap[Long, Long]) = Json.arr(h.toSeq.map { case (d, n) => Json.arr(Json.fromLong(d), Json.fromLong(n)) }: _*)
     foldRuns(Json.obj(
-      "format" -> Json.fromString("re-kline/3"),
+      "format" -> Json.fromString("re-kline/4"),
       "id" -> Json.fromString(k.id),
       "kind" -> Json.fromString(k.kind),
       "corpus" -> Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"), "fingerprint" -> Json.fromString(fingerprint)),
@@ -1111,6 +1125,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       "feedbackTruncated" -> Json.fromBoolean(truncated),
       "sharedCells" -> Json.arr(shared.map(Json.fromInt): _*),
       "activeBefore" -> activeBefore,
+      "heldBefore" -> heldBefore,
       "activeAfter" -> activeAfter,
       "pairs" -> pairs,
       "outputs" -> Json.obj("outputVector" -> Json.Null, "mergedOutputVector" -> Json.Null)))
@@ -1130,7 +1145,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       val open = sp.hcursor.downField("fromOpen").focus.getOrElse(Json.obj()).mapObject(_.add("reason", Json.fromString("splice")))
       val l = tick()
       Json.obj(
-        "format" -> Json.fromString("re-kline/3"),
+        "format" -> Json.fromString("re-kline/4"),
         "id" -> Json.fromString(s"$instance:$l"),
         "kind" -> Json.fromString("splice"),
         "corpus" -> Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"), "fingerprint" -> Json.fromString(fingerprint)),
@@ -1176,7 +1191,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     asserters.clear()
     rest.clear()  // every machine's rest is the zero pair again (reading 15)
     persist(out)
-    ring.clear(); baseline.clear(); current.clear(); lastStep = -1L; baselineSet = false
+    ring.clear(); baseline.clear(); baselineHeld = Nil; current.clear(); lastStep = -1L; baselineSet = false
   }
 
   def onMachineRemoved(machineName: String): Unit = if (capture) {
@@ -1219,6 +1234,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       "activator" -> Json.fromString(k.activator), "open" -> k.open, "held" -> Json.arr(k.held.map(Json.fromString): _*),
       "path" -> Json.arr(k.path: _*), "refusedBy" -> Json.fromString(k.refusedBy),
       "focalPairs" -> Json.arr(k.focalPairs: _*), "focalActiveBefore" -> k.focalActiveBefore,
+      "focalHeldBefore" -> k.focalHeldBefore,
       "focalActiveAfter" -> activesJson(current.getOrElse(k.machine, Nil)),
       "input" -> regionJsonOf(k.input), "output" -> regionJsonOf(k.output),
       "reason" -> Json.fromString(k.reason), "rank" -> Json.fromInt(k.rank), "continues" -> Json.fromString(k.continues),
@@ -1255,6 +1271,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       k.path = oc.downField("path").as[Vector[Json]].getOrElse(Vector.empty)
       k.focalPairs = oc.downField("focalPairs").as[Vector[Json]].getOrElse(Vector.empty)
       k.focalActiveBefore = oc.downField("focalActiveBefore").focus.getOrElse(Json.arr())
+      k.focalHeldBefore = oc.downField("focalHeldBefore").focus.getOrElse(Json.arr())  // none before re-kline/4 (#1134)
       // re-kline/2's window state; a re-kline-open/1 checkpoint has none.
       oc.get[String]("reason").foreach(k.reason = _)
       oc.get[String]("continues").foreach(k.continues = _)
@@ -1300,6 +1317,7 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
     open.foreach(k => keepFrom = math.min(keepFrom, k.openStep - 1))
     while (ring.nonEmpty && ring.head.step < keepFrom) {
       ring.head.changed.foreach { case (n, l) => baseline(n) = l }
+      baselineHeld = ring.head.held
       ring.remove(0)
     }
     closed.filterInPlace { case (_, c) => c._4 >= keepFrom - 1 }
@@ -1361,7 +1379,8 @@ final class KlineTracker(val instance: String, val store: KlineStore, tick: () =
       "format" -> Json.fromString(format match {
         case "re-kline/1" => "re-kline-bundle/1"
         case "re-kline/2" => "re-kline-bundle/2"
-        case _ => "re-kline-bundle/3"
+        case "re-kline/3" => "re-kline-bundle/3"
+        case _ => "re-kline-bundle/4"
       }),
       "source" -> Json.obj("instance" -> Json.fromString(instance)),
       "corpus" -> Json.obj("algorithm" -> Json.fromString("sha256/resident-declared-v1"), "fingerprint" -> Json.fromString(fingerprint)),
