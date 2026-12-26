@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.LinkedBlockingQueue
 import scala.collection.mutable
+import scala.concurrent.duration._
 
 /** The frame starter (SURFACE_SPEC "Frame starter"; CONTINUATIONS_APPROVAL_CHAIN
   * "Frames started by a Perception Engine"; RealityEngine_CI#972, C2).
@@ -190,9 +191,14 @@ final class FrameStarter(realityEngineUrl: String, backend: SttpBackend[Identity
     }
   }
 
+  // Dedicated lifecycle timeout (SURFACE_SPEC "Frame starter", RealityEngine_LSP#275):
+  // 120 s by default, matching all other voters.
+  private def lifecycleTimeout: FiniteDuration =
+    sys.env.get("PE_FRAME_STARTER_TIMEOUT_SECONDS").flatMap(_.trim.toIntOption).filter(_ > 0).getOrElse(120).seconds
+
   private def lifecycle(path: String, body: Json, key: String): Json =
     parse(basicRequest.post(uri"${lifecycleUrl + path}").body(body.noSpaces).contentType("application/json")
-      .header("Authorization", s"Bearer $key").response(asString).send(backend).body)
+      .header("Authorization", s"Bearer $key").readTimeout(lifecycleTimeout).response(asString).send(backend).body)
 
   private def arr(j: Json, field: String): Vector[Json] = j.hcursor.downField(field).focus.flatMap(_.asArray).getOrElse(Vector.empty)
   private def num(j: Json, field: String): Long = j.hcursor.downField(field).focus.flatMap(_.asNumber).map(_.toDouble.toLong).getOrElse(0L)
