@@ -26,25 +26,33 @@ object SemanticMetrics {
   // Resolution mirrors the RE (SEMANTICS_MANIFEST, else walk up from
   // MACHINES_DIR) so both halves of a runtime agree on corpus identity.
 
-  private def manifestFile: Option[File] = {
-    val explicit = sys.env.get("SEMANTICS_MANIFEST").filter(_.nonEmpty).map(new File(_))
-    explicit.orElse {
-      // Deliberately duplicated from com.realityengine.MachineCorpus in the RE
-      // module. perception-engine is a *separate* sbt build — the root
-      // build.sbt declares no aggregate and no dependsOn
-      // (RealityEngine_CI/docs/BUILD_CONTROL_CONTRACT.md §2.1) — so there is no
-      // shared classpath to import it from. Keep the two in step: MACHINES_DIR
-      // is the machines directory itself, not the repository root, and
-      // startUniverse.sh passes the corpus it selected rather than the whole
-      // repo (RealityEngine_CI/docs/MACHINES_DIR_SWEEP.md).
-      val machinesDir = sys.env.getOrElse("MACHINES_DIR", "../RealityEngine_Machines/machines")
-      val start = new File(machinesDir).getAbsoluteFile
-      Iterator.iterate(start)(_.getParentFile)
-        .takeWhile(_ != null).take(6)
-        .map(dir => new File(new File(dir, "semantics"), "abox-manifest.json"))
-        .find(_.exists())
-    }.filter(_.exists())
-  }
+  // The files to look for, in order. sys.env is fixed for the JVM's life, so
+  // this is resolved once; it used to be re-derived (two sys.env reads, each a
+  // copy of the whole environment) on every call, once per active source per
+  // push: 22% of the PE's CPU per push at 1,002 machines (RealityEngine_CI#1167).
+  // Existence is still checked on every call, so a manifest written after boot
+  // is found.
+  private lazy val manifestCandidates: List[File] =
+    sys.env.get("SEMANTICS_MANIFEST").filter(_.nonEmpty).map(new File(_)) match {
+      case Some(explicit) => List(explicit)
+      case None =>
+        // Deliberately duplicated from com.realityengine.MachineCorpus in the RE
+        // module. perception-engine is a *separate* sbt build — the root
+        // build.sbt declares no aggregate and no dependsOn
+        // (RealityEngine_CI/docs/BUILD_CONTROL_CONTRACT.md §2.1) — so there is no
+        // shared classpath to import it from. Keep the two in step: MACHINES_DIR
+        // is the machines directory itself, not the repository root, and
+        // startUniverse.sh passes the corpus it selected rather than the whole
+        // repo (RealityEngine_CI/docs/MACHINES_DIR_SWEEP.md).
+        val machinesDir = sys.env.getOrElse("MACHINES_DIR", "../RealityEngine_Machines/machines")
+        val start = new File(machinesDir).getAbsoluteFile
+        Iterator.iterate(start)(_.getParentFile)
+          .takeWhile(_ != null).take(6)
+          .map(dir => new File(new File(dir, "semantics"), "abox-manifest.json"))
+          .toList
+    }
+
+  private def manifestFile: Option[File] = manifestCandidates.find(_.exists())
 
   // machine name -> ABox base IRI (manifest iri minus the #machine fragment).
   @volatile private var manifestCache: Option[(Long, Map[String, String])] = None
@@ -75,6 +83,10 @@ object SemanticMetrics {
 
   def manifestAvailable: Boolean = manifestFile.isDefined
   def manifestMachines: Int = manifestBases.size
+
+  /** Machine name -> ABox base IRI, the whole manifest. Read it once and look
+   *  names up in it, rather than calling baseIriFor per name in a loop. */
+  def bases: Map[String, String] = manifestBases
 
   /** ABox base IRI for a machine name, or None when it is not in the corpus. */
   def baseIriFor(machineName: Option[String]): Option[String] =

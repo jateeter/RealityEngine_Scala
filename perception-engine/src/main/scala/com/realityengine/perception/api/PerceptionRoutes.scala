@@ -184,11 +184,15 @@ class PerceptionRoutes(
   // Semantic audit ring buffer — re:PerceptionEvent records emitted on push
   // (RealityEngine_Machines docs/SEMANTIC_AUDIT_CONTRACT.md, milestone M5).
   private val semanticAuditCapacity = 1000
-  private val semanticAudit = new java.util.concurrent.ConcurrentLinkedDeque[Json]()
+  // A bounded ArrayDeque under a lock, not a ConcurrentLinkedDeque: that
+  // class's size() walks every node, and this was called on every append, once
+  // per active source per push: 13% of the PE's CPU per push at 1,002 machines
+  // (RealityEngine_CI#1167).
+  private val semanticAudit = new java.util.ArrayDeque[Json](semanticAuditCapacity + 1)
 
-  private def recordSemanticAudit(record: Json): Unit = {
+  private def recordSemanticAudit(record: Json): Unit = semanticAudit.synchronized {
     semanticAudit.addLast(record)
-    while (semanticAudit.size() > semanticAuditCapacity) semanticAudit.pollFirst()
+    if (semanticAudit.size() > semanticAuditCapacity) semanticAudit.pollFirst()
   }
 
   // MQTT bridge — boots from env vars at construction; also startable via POST /api/mqtt/enable.
@@ -286,6 +290,8 @@ class PerceptionRoutes(
   }
 
   // SSE broadcast hub — mirrors /ws but as Server-Sent Events for /api/events
+  // Open /api/events streams; broadcast builds an event only when one is open.
+  private val sseSubscribers = new java.util.concurrent.atomic.AtomicInteger(0)
   private val (ssePEQueue, ssePEBroadcast) = {
     Source.queue[Json](16, OverflowStrategy.dropHead)
       .toMat(BroadcastHub.sink[Json](bufferSize = 1))(Keep.both)
@@ -1017,6 +1023,8 @@ class PerceptionRoutes(
         // per active source whose region this push wrote into the universal
         // Reality Event, attributed to the upstream that produced it and
         // joined to the corpus ABox when the source names a machine.
+        // The manifest's bases once per push, not once per source (#1167).
+        val bases = SemanticMetrics.bases
         engine.getSources.filter(_.active).foreach { src =>
           val machineName = src match {
             case t: TestSourceConfig => Option(t.machineName).filter(_.nonEmpty)
@@ -1027,7 +1035,7 @@ class PerceptionRoutes(
             case _: TestSourceConfig   => "test"
             case _                     => "unattributed"
           }
-          val base = SemanticMetrics.baseIriFor(machineName)
+          val base = machineName.flatMap(bases.get)
           SemanticMetrics.recordPerceptionEvent(integration, base.isDefined)
           recordSemanticAudit(Json.obj(
             "type"        -> "re:PerceptionEvent".asJson,
@@ -1161,9 +1169,23 @@ class PerceptionRoutes(
       "state" -> encodeEngineState(engine.getState(lastPush.get(), AutoConfig(isAutoRunning, autoIntervalMs))),
     ))
 
-  private def broadcast(json: Json): Unit = {
-    broadcastActor ! WsBroadcastActor.BroadcastMsg(json.noSpaces)
-    ssePEQueue.offer(json)
+  /** Send an event to every /ws and /api/events client.
+   *
+   *  By name, and built only when a client is connected: a push broadcasts
+   *  the engine state and the whole push result, and building and
+   *  serializing them for nobody was up to 16% of the PE's CPU per push at
+   *  1,002 machines (RealityEngine_CI#1167). An event with no listener is
+   *  dropped, as the WebSocket actor always did; the SSE hub used to buffer
+   *  up to 17 of them for whichever client connected next, which replayed
+   *  stale events to it (C++ and LSP send a new client only what follows). */
+  private def broadcast(json: => Json): Unit = {
+    val ws  = WsBroadcastActor.connectedClients.get() > 0
+    val sse = sseSubscribers.get() > 0
+    if (ws || sse) {
+      val event = json
+      if (ws)  broadcastActor ! WsBroadcastActor.BroadcastMsg(event.noSpaces)
+      if (sse) ssePEQueue.offer(event)
+    }
     ()
   }
 
@@ -1223,7 +1245,7 @@ class PerceptionRoutes(
             vectorSize         = engine.vectorDimension,
             // The metric stays a timestamp; it now reads the one inside the step.
             lastPushMs         = lastPush.get().hcursor.get[Long]("timestamp").getOrElse(0L),
-            auditBufferRecords = semanticAudit.size(),
+            auditBufferRecords = semanticAudit.synchronized(semanticAudit.size()),
           ) + SemanticMetrics.renderMqtt(mqttBridgeRef.get())))
       }
     },
@@ -1234,7 +1256,7 @@ class PerceptionRoutes(
         val bounded = math.max(0, math.min(limit, semanticAuditCapacity))
         val records = {
           import scala.jdk.CollectionConverters._
-          semanticAudit.asScala.toVector.takeRight(bounded)
+          semanticAudit.synchronized(semanticAudit.asScala.toVector).takeRight(bounded)
         }
         complete(Json.obj("records" -> Json.arr(records: _*), "count" -> records.length.asJson))
       } }
@@ -1579,6 +1601,11 @@ class PerceptionRoutes(
     path("api" / "events") {
       get {
         complete(ssePEBroadcast
+          .watchTermination() { (mat, done) =>
+            sseSubscribers.incrementAndGet()
+            done.onComplete(_ => sseSubscribers.decrementAndGet())(system.dispatcher)
+            mat
+          }
           .map(json => ServerSentEvent(json.noSpaces))
           .keepAlive(15.seconds, () => ServerSentEvent.heartbeat))
       }
