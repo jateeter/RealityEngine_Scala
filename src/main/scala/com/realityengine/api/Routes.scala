@@ -574,7 +574,7 @@ class Routes(
     // given one — it never enters the perceptual space — so it is ingested under
     // the versioned name with nothing allocated.
     machine.perceptualMapping.foreach { pm =>
-      val base = spaceRuntime.getPerceptualSpace.getPerceptualVector.length
+      val base = spaceRuntime.getPerceptualSpace.dimension
       machine.perceptualMapping = Some(pm.copy(
         input  = RegionMapping(base, pm.input.length),
         output = RegionMapping(base + pm.input.length, pm.output.length)))
@@ -1487,7 +1487,7 @@ class Routes(
     emit("re_step_phase_detail", if (spaceRuntime.getPhaseDetail) 1.0 else 0.0)
 
     // ── Runtime parity gauges — cross-runtime-parity.json dashboard ────────
-    val vectorDim = spaceRuntime.getPerceptualSpace.getPerceptualVector.length
+    val vectorDim = spaceRuntime.getPerceptualSpace.dimension
     emitMeta("re_runtime_dimension",          "Current perceptual-space dimension.", "gauge")
     emit   ("re_runtime_dimension",           vectorDim.toDouble)
     emitMeta("re_runtime_required_dimension", "Dimension required to fit all machine mappings.", "gauge")
@@ -1554,7 +1554,7 @@ class Routes(
             // disagreement about a machine mapped at [14364:14384] which was
             // resident and live the whole time (RealityEngine_CI#422).
             pathEnd { get { complete(Json.obj(
-              "eventDimension"   -> Json.fromInt(spaceRuntime.getPerceptualSpace.getPerceptualVector.length),
+              "eventDimension"   -> Json.fromInt(spaceRuntime.getPerceptualSpace.dimension),
               "matchThreshold"    -> Json.fromDoubleOrNull(matchThresholdRef.get),
               "qdrantUrl"         -> Json.fromString(sys.env.getOrElse("QDRANT_URL", "http://localhost:4333")),
               "collectionName"    -> Json.fromString(sys.env.getOrElse("COLLECTION_NAME", "reality-events"))
@@ -1574,14 +1574,14 @@ class Routes(
                     "error" -> Json.fromString("dimension query parameter is required")))
                 case Some(d) =>
                   val required = spaceRuntime.requiredDimension
-                  val current  = spaceRuntime.getPerceptualSpace.getPerceptualVector.length
+                  val current  = spaceRuntime.getPerceptualSpace.dimension
                   if (spaceRuntime.widenTo(d))
                     complete(Json.obj(
                       "success"           -> Json.fromBoolean(true),
                       // The width the engine actually has, never the value asked
                       // for — those differ whenever the space was already wider.
                       "dimension"         -> Json.fromInt(
-                        spaceRuntime.getPerceptualSpace.getPerceptualVector.length),
+                        spaceRuntime.getPerceptualSpace.dimension),
                       "requiredDimension" -> Json.fromInt(required)))
                   else {
                     // Name the bound that was violated. "The corpus needs more
@@ -1818,7 +1818,7 @@ class Routes(
               // `/api/runtime/vector-space` reports as `dimension`. Read here
               // rather than inside the engine so the route decides against the
               // same number it publishes.
-              val spaceDim = spaceRuntime.getPerceptualSpace.getPerceptualVector.length
+              val spaceDim = spaceRuntime.getPerceptualSpace.dimension
               onComplete(engine.processAcrossMachines(vec, spaceDim)) {
                 case Success(outputs) =>
                   val result = Json.obj(
@@ -2739,7 +2739,7 @@ class Routes(
             "domainWorkerPool" -> Json.obj("semantics" -> Json.fromString("akka-futures"))
           )) } },
           path("vector-space") { get {
-            val dim    = spaceRuntime.getPerceptualSpace.getPerceptualVector.length
+            val dim    = spaceRuntime.getPerceptualSpace.dimension
             // Input AND output. This folded over input mappings alone, so it
             // under-reported for every machine whose output region sits beyond
             // its input — much of the corpus. Now shared with the write path,

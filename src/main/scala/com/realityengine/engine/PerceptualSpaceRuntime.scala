@@ -158,7 +158,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
         resetFailSafeActive()
       } else {
         val need = failSafeMaxCell
-        if (need > perceptualSpace.getPerceptualVector.length) {
+        if (need > perceptualSpace.dimension) {
           perceptualSpace.growTo(need)
         }
       }
@@ -174,7 +174,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
       failSafeReason = Some(reasonOpt.filter(_.nonEmpty).getOrElse("manual"))
       failSafeActivatedAtStep = Some(immediateStepCount)
       val need = failSafeMaxCell
-      if (need > perceptualSpace.getPerceptualVector.length) {
+      if (need > perceptualSpace.dimension) {
         perceptualSpace.growTo(need)
       }
       failSafeVector.toSeq.sortBy(_._1).foreach { case (c, v) =>
@@ -202,7 +202,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     }
     if (!failSafeActive) return cells
     val need = failSafeMaxCell
-    if (need > perceptualSpace.getPerceptualVector.length) {
+    if (need > perceptualSpace.dimension) {
       perceptualSpace.growTo(need)
     }
     failSafeVector.toSeq.sortBy(_._1).foreach { case (c, v) =>
@@ -372,7 +372,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     * parameter and assigned nothing at all (RealityEngine_CI#425).
     */
   def widenTo(requested: Int): Boolean = {
-    val current = perceptualSpace.getPerceptualVector.length
+    val current = perceptualSpace.dimension
     if (requested < requiredDimension || requested < current) false
     else { perceptualSpace.growTo(requested); true }
   }
@@ -840,9 +840,7 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     // arbitration did.
     // A -1 the previous commit left is a don't-care output cell, never an
     // input: the ISRE reads it as 0 (SURFACE_SPEC 1.6.2, 1.6.3).
-    perceptualSpace.getPerceptualVector.zipWithIndex.foreach { case (v, i) =>
-      if (v == -1.0) perceptualSpace.updateRegion(i, Vector(0.0))
-    }
+    perceptualSpace.clearDontCares()
     val isre = sparseTrajectory(stepNum, perceptualSpace.getPerceptualVector)
     tickStepPhase(0)                                    // B1: ISRE captured
 
@@ -1216,13 +1214,13 @@ class PerceptualSpaceRuntime(dimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     // (SURFACE_SPEC "Latched and single-shot outputs", 1.6.3).
     // Once per cell: two machines presenting into one region both name it (#1108).
     dontCare.distinct.foreach { cell =>
-      if (!byCell.contains(cell) && cell >= 0 && cell < perceptualSpace.getPerceptualVector.length) {
+      if (!byCell.contains(cell) && cell >= 0 && cell < perceptualSpace.dimension) {
         perceptualSpace.updateRegion(cell, Vector(-1.0))
         osreCells += TrajectoryCell(cell, -1.0)
       }
     }
     val finalOsreCells = applyFailSafeOnCommit(stepNum, osreCells.toList.sortBy(_.index))
-    val osre = TrajectoryEntry(stepNum, perceptualSpace.getPerceptualVector.length,
+    val osre = TrajectoryEntry(stepNum, perceptualSpace.dimension,
                                finalOsreCells)
     tickStepPhase(2)                                    // B3: OSRE resolved
     lastArbitration = records.toList
