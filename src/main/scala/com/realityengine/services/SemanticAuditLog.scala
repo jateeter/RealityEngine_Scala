@@ -1,6 +1,6 @@
 package com.realityengine.services
 
-import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.ArrayDeque
 import scala.jdk.CollectionConverters._
 
 /**
@@ -27,20 +27,25 @@ object SemanticAuditLog {
 
   val Capacity = 1000
 
-  private val buffer = new ConcurrentLinkedDeque[Observation]()
+  // A bounded ArrayDeque under a lock, not a ConcurrentLinkedDeque: that
+  // class's size() walks every node, and record() called it on every append,
+  // once per sequence step match. That was 7% of the RE's CPU per step at
+  // 1,002 machines (RealityEngine_CI#1167). Appends come from the step's serial
+  // audit pass, so the lock is uncontended.
+  private val buffer = new ArrayDeque[Observation](Capacity + 1)
 
-  def record(observation: Observation): Unit = {
+  def record(observation: Observation): Unit = buffer.synchronized {
     buffer.addLast(observation)
-    while (buffer.size() > Capacity) buffer.pollFirst()
+    if (buffer.size() > Capacity) buffer.pollFirst()
   }
 
   /** Oldest-to-newest, at most `limit` most recent observations. */
   def recent(limit: Int): List[Observation] = {
     val bounded = math.max(0, math.min(limit, Capacity))
-    buffer.asScala.toList.takeRight(bounded)
+    buffer.synchronized(buffer.asScala.toList).takeRight(bounded)
   }
 
-  def size: Int = buffer.size()
+  def size: Int = buffer.synchronized(buffer.size())
 
-  def clear(): Unit = buffer.clear()
+  def clear(): Unit = buffer.synchronized(buffer.clear())
 }

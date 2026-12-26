@@ -14,6 +14,10 @@ object WsBroadcastActor {
 
   def props(): Props = Props(new WsBroadcastActor)
 
+  /** Connected /ws clients, counted from stream materialization to termination.
+   *  The routes read it to skip building events nobody receives (#1167). */
+  val connectedClients = new java.util.concurrent.atomic.AtomicInteger(0)
+
   /**
    * Build a WS Flow for a single client connection and register its queue
    * with the broadcast actor so it receives all future broadcasts.
@@ -31,7 +35,10 @@ object WsBroadcastActor {
     val outSource = source
       .map[Message](TextMessage(_))
       .watchTermination() { (_, done) =>
+        // Counted when the stream materializes, i.e. when a client connects.
+        connectedClients.incrementAndGet()
         done.onComplete { _ =>
+          connectedClients.decrementAndGet()
           actor ! Unsubscribe(queue)
         }(mat.executionContext)
         akka.NotUsed
