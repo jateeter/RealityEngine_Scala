@@ -12,8 +12,11 @@ package com.realityengine.models
  *  The backing store is a mutable Array[Double].  All hot-path mutations
  *  (mergeMachineOutput, updateRegion) write directly into the array —
  *  no full-vector allocation per merge.  An immutable Vector[Double] snapshot
- *  is produced only by getPerceptualVector / extractMachineInput / getRegion,
- *  which are called at most once per simulation step.
+ *  is produced only by getPerceptualVector / extractMachineInput / getRegion.
+ *  getPerceptualVector copies the whole space: never call it for its length
+ *  (use `dimension`, which is always the array's length) or inside a per-cell
+ *  loop.  Doing both, once per don't-care cell at commit, was 53% of the RE's
+ *  CPU per step at 1,002 machines (RealityEngine_CI#1167).
  *
  *  Dimension management:
  *   growTo(n)           — expands the space to n, preserving existing values.
@@ -96,6 +99,13 @@ class PerceptualSpace(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSIO
     val slice = new Array[Double](length)
     System.arraycopy(perceptualArray, offset, slice, 0, length)
     slice.toVector
+  }
+
+  /** Rewrite every -1 (a don't-care the last commit left) as 0, in place.
+   *  O(dimension) over the array, with no snapshot (SURFACE_SPEC 1.6.2, 1.6.3). */
+  def clearDontCares(): Unit = {
+    var i = 0
+    while (i < _dimension) { if (perceptualArray(i) == -1.0) perceptualArray(i) = 0.0; i += 1 }
   }
 
   def reset(): Unit = java.util.Arrays.fill(perceptualArray, 0.0)
