@@ -22,6 +22,7 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
   // PEs use, so all three are one shape and recognisable as minted.
   private def mintSourceId(): String = s"source-${uuidGen.generate()}"
 
+  private var retiredSourceCells: Set[Int] = Set.empty
   private var sources: Map[String, SourceConfig]        = Map.empty
   private var testStep: Map[String, Int]                = Map.empty
   private var walkState: Map[String, Vector[Double]]    = Map.empty
@@ -365,6 +366,37 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
     }
   }
 
+  /** CAS retirement under the same monitor as ingress and push assembly.
+    * The cache fence also rejects stale cells echoed by a late RE reply. */
+  def reconcileExpiredSource(id: String, expected: Json): Option[SourceConfig] = synchronized {
+    sources.get(id) match {
+      case Some(s: SensorSourceConfig) =>
+        val fields = Vector("id", "sensorId", "name", "type", "origin", "ttlMs", "region", "lastUpdated", "lastValue")
+        val actual = PerceptionJsonCodecs.encodeSourceConfig(reported(s))
+        val equal = expected.asObject.exists(_.size == fields.size) && fields.forall { key =>
+          expected.hcursor.downField(key).focus.isDefined && expected.hcursor.downField(key).focus == actual.hcursor.downField(key).focus
+        }
+        val Region(offset, length) = s.region
+        val valid = offset >= 0 && length > 0 && offset.toLong+length <= persistentVector.length && s.ttlMs > 0
+        val expired = s.lastUpdated match {
+          case None => s.lastValue.isEmpty
+          case Some(at) => at >= 0 && System.currentTimeMillis()-at > s.ttlMs
+        }
+        val collision = sources.exists { case (otherId, other) =>
+          otherId != id && ((other match { case x: SensorSourceConfig => x.sensorId == s.sensorId; case _ => false }) ||
+            (other.region.offset.toLong < offset.toLong+length && offset.toLong < other.region.offset.toLong+other.region.length))
+        }
+        if (!equal || !valid || !expired || collision || (offset until offset+length).exists(osreFold.contains)) None
+        else {
+          (offset until offset+length).foreach { cell => persistentVector(cell)=0.0; retiredSourceCells += cell }
+          val retired = s.copy(active=false)
+          sources = sources.updated(id, retired)
+          Some(retired)
+        }
+      case _ => None
+    }
+  }
+
   def getSource(id: String): Option[SourceConfig] = synchronized { sources.get(id) }
 
   /** Sources in canonical order: (name, id).
@@ -484,6 +516,9 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
   /** As assembleWithFolds, with the source whose value landed in each cell. */
   private def assembleFull(): (Vector[Double], Vector[Json], Array[(String, SourceConfig)]) = synchronized {
     val out    = persistentVector.clone()
+    retiredSourceCells.foreach { cell =>
+      if (cell >= 0 && cell < out.length && !osreFold.contains(cell)) out(cell) = 0.0
+    }
     val outLen = out.length
     // Which cells a source wrote this instant: only those are folded with the
     // OSRE term; a cell only the OSRE holds keeps its value. `writer` is the
