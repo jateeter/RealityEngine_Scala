@@ -1073,9 +1073,10 @@ class PerceptionRoutes(
           case Right(ps) if ps.nonEmpty =>
             val machineResults = parsed.hcursor.downField("machineResults").focus.getOrElse(Json.Null)
             val nextPs         = VectorAggregator.aggregate(ps, machineResults)
-            engine.updateFromPerceptualSpace(CloneComposition.fold(nextPs,clones))
+            engine.publishReply(CloneComposition.fold(nextPs,clones),
+              OsreFold.cellsWithMachine(parsed, machineCorpus.get().foldOperator))
             engine.synchronized {clonePrevious=clones}
-          case _ =>
+          case _ => engine.setOsreFoldCells(OsreFold.cellsWithMachine(parsed, machineCorpus.get().foldOperator))
         }
         // The OSRE cells this push produced, read before the reply is narrowed
         // (ARBITER_CONTRACT.md §4.4b).
@@ -1086,7 +1087,6 @@ class PerceptionRoutes(
         injectMutations()
         // The step's K-line facts go to the frame starter, off the push path (#972).
         frameStarter.enqueue(parsed)
-        engine.setOsreFoldCells(OsreFold.cellsWithMachine(parsed, machineCorpus.get().foldOperator))
 
         // Consume the Reality Engine's mergeBatch; do not rebuild it.
         //

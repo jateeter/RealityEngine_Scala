@@ -377,14 +377,14 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
           expected.hcursor.downField(key).focus.isDefined && expected.hcursor.downField(key).focus == actual.hcursor.downField(key).focus
         }
         val Region(offset, length) = s.region
-        val valid = offset >= 0 && length > 0 && offset.toLong+length <= persistentVector.length && s.ttlMs > 0
+        val valid = offset >= 0 && length > 0 && offset.toLong+length <= persistentVector.length && s.ttlMs > 0 && s.origin.exists(_.nonEmpty)
         val expired = s.lastUpdated match {
           case None => s.lastValue.isEmpty
           case Some(at) => at >= 0 && System.currentTimeMillis()-at > s.ttlMs
         }
         val collision = sources.exists { case (otherId, other) =>
           otherId != id && (other.region.offset < 0 || other.region.length < 0 || (other match { case x: SensorSourceConfig => x.sensorId == s.sensorId; case _ => false }) ||
-            (other.region.offset.toLong < offset.toLong+length && offset.toLong < other.region.offset.toLong+other.region.length))
+            (other.region.length > 0 && other.region.offset.toLong < offset.toLong+length && offset.toLong < other.region.offset.toLong+other.region.length))
         }
         if (!equal || !valid || !expired || collision || (offset until offset+length).exists(osreFold.contains)) None
         else {
@@ -668,6 +668,12 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
   def clearCloneBlock(offset: Int): Unit = synchronized {
     (offset until offset+64).foreach { i => if(i<persistentVector.length)persistentVector(i)=0d }
     osreFold = osreFold.filterNot {case (i,_)=>i>=offset && i<offset+64}
+  }
+
+  /** A reply's vector and ownership describe one committed RE step. */
+  def publishReply(ps: Vector[Double], cells: Map[Int, (String, String)]): Unit = synchronized {
+    updateFromPerceptualSpace(ps)
+    osreFold = cells
   }
 
   def updateFromPerceptualSpace(ps: Vector[Double]): Unit = synchronized {
