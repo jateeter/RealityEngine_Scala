@@ -312,6 +312,29 @@ class Routes(
   // via engine.getHistory and is still counted by ces_history_size in
   // /api/metrics.
   private val engineHistory      = new java.util.concurrent.ConcurrentLinkedDeque[Json]()
+
+  // The ACS vote's policy and key (SURFACE_SPEC 1.7.0, RealityEngine_CI#1175),
+  // read once; the instance UUID is the instance clock's. An instance without
+  // them answers a vote 503 with why.
+  private lazy val acsVoter = com.realityengine.acs.AcsVote.voterFromEnv(spaceRuntime.instanceUuid)
+
+  /** POST /api/engine/process with acsVote: a signed verdict that commits
+    * nothing — no step, no clock tick, no history, no machine touched. */
+  private def acsVoteRoute(body: Json): Route = {
+    val refuse = (status: StatusCode, message: String) => complete(status -> Json.obj("error" -> Json.fromString(message)))
+    Seq("vector", "sparseVector", "domainVectors").find(k => body.hcursor.downField(k).succeeded) match {
+      case Some(k) => refuse(StatusCodes.BadRequest, s"a vote (acsVote) carries no $k")
+      case None =>
+        acsVoter match {
+          case Left(why) => refuse(StatusCodes.ServiceUnavailable, s"this instance cannot vote: $why")
+          case Right(voter) =>
+            voter.vote(body.hcursor.downField("acsVote").focus.getOrElse(Json.Null)) match {
+              case Left(e)        => refuse(StatusCodes.getForKey(e.status).getOrElse(StatusCodes.BadRequest), e.message)
+              case Right(verdict) => complete(Json.obj("result" -> Json.obj("acsVerdict" -> verdict)))
+            }
+        }
+    }
+  }
   private val EngineHistoryLimit = 256
 
   /** One `outputs` element of `POST /api/engine/process`.
@@ -1813,6 +1836,7 @@ class Routes(
             // and emit raw per-sequence assertions, so the arbiters never ran
             // and the response shape differed from the other two (#254).
             path("process") { post { entity(as[Json]) { body =>
+              if (body.hcursor.downField("acsVote").succeeded) acsVoteRoute(body) else {
               val vec = body.hcursor.downField("vector").as[Vector[Double]].getOrElse(Vector.empty)
               // The live space length, which is exactly what
               // `/api/runtime/vector-space` reports as `dimension`. Read here
@@ -1834,6 +1858,7 @@ class Routes(
                 case Failure(e) =>
                   complete(StatusCodes.InternalServerError ->
                     Json.obj("error" -> Json.fromString(e.getMessage)))
+              }
               }
             } } },
             // Full reset, matching C++ and LSP. This called resetAllSequences()
