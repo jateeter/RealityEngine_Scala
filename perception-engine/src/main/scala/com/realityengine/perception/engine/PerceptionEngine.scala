@@ -383,7 +383,7 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
           case Some(at) => at >= 0 && System.currentTimeMillis()-at > s.ttlMs
         }
         val collision = sources.exists { case (otherId, other) =>
-          otherId != id && ((other match { case x: SensorSourceConfig => x.sensorId == s.sensorId; case _ => false }) ||
+          otherId != id && (other.region.offset < 0 || other.region.length < 0 || (other match { case x: SensorSourceConfig => x.sensorId == s.sensorId; case _ => false }) ||
             (other.region.offset.toLong < offset.toLong+length && offset.toLong < other.region.offset.toLong+other.region.length))
         }
         if (!equal || !valid || !expired || collision || (offset until offset+length).exists(osreFold.contains)) None
