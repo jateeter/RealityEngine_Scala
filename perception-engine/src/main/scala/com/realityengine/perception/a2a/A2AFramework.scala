@@ -615,6 +615,19 @@ object A2AFramework {
     "default"       -> Json.obj("disposition" -> "allow".asJson, "reason" -> "default-allow".asJson),
     "rules"         -> Json.arr(
       Json.obj(
+        "id"   -> "ask-trigger-approval".asJson,
+        "hook" -> "steps/agentTrigger".asJson,
+        "when" -> Json.obj(
+          "field" -> "extension.dispatch.requiresApproval".asJson,
+          "op"    -> "eq".asJson,
+          "value" -> true.asJson,
+        ),
+        "then" -> Json.obj(
+          "disposition" -> "ask".asJson,
+          "reason"      -> "requires-distinct-approver".asJson,
+        ),
+      ),
+      Json.obj(
         "id"   -> "ask-explicit-approval".asJson,
         "hook" -> "steps/userMessage".asJson,
         "when" -> Json.obj(
@@ -628,8 +641,8 @@ object A2AFramework {
         ),
       ),
       Json.obj(
-        "id"   -> "ask-trigger-approval".asJson,
-        "hook" -> "steps/agentTrigger".asJson,
+        "id"   -> "ask-explicit-tool-approval".asJson,
+        "hook" -> "steps/toolCallRequest".asJson,
         "when" -> Json.obj(
           "field" -> "extension.dispatch.requiresApproval".asJson,
           "op"    -> "eq".asJson,
@@ -679,6 +692,23 @@ final class A2AService(
   private var ingressTotal: Long = 0L
   private var ingressCommitted: Long = 0L
   private var mcpCallsTotal: Long = 0L
+  private var commitsAllowed: Long = 0L
+  private var commitsDenied: Long = 0L
+  private var decisionsAllow: Long = 0L
+  private var decisionsAsk: Long = 0L
+  private var decisionsDeny: Long = 0L
+
+  /** One policy evaluation, counted by its disposition (SURFACE_SPEC "A2A
+    * Framework Surface", telemetry; RealityEngine_CI#1226). `defer` and
+    * `modify` count in none of the three. Called under `lock`.
+    */
+  private def recordDispositionLocked(decision: Json): Unit =
+    decision.hcursor.get[String]("disposition").toOption match {
+      case Some("allow") => decisionsAllow += 1
+      case Some("ask")   => decisionsAsk += 1
+      case Some("deny")  => decisionsDeny += 1
+      case _             => ()
+    }
 
   loadPolicyFromEnv()
   loadDirectory()
@@ -838,7 +868,8 @@ final class A2AService(
   }
 
   def statusJson(): Json = lock.synchronized {
-    Json.obj(
+    val agentIds = directoryAgents.keys.toVector.sorted
+    val status = Json.obj(
       "participation" -> (if (enabledFlag) "active" else "not-active").asJson,
       "enabled"       -> enabledFlag.asJson,
       "reA2aVersion"  -> ReA2aVersion.asJson,
@@ -848,7 +879,7 @@ final class A2AService(
       "directory"     -> Json.obj(
         "path"       -> directoryPath.asJson,
         "agentCount" -> directoryAgentCount.asJson,
-        "agents"     -> directoryAgents.keys.toVector.asJson,
+        "agents"     -> agentIds.asJson,
       ),
       "openSessions"  -> sessionChains.size.asJson,
       "telemetry"     -> Json.obj(
@@ -859,6 +890,11 @@ final class A2AService(
         "ingressTotal"        -> ingressTotal.asJson,
         "ingressCommitted"    -> ingressCommitted.asJson,
         "mcpCallsTotal"       -> mcpCallsTotal.asJson,
+        "commitsAllowed"      -> commitsAllowed.asJson,
+        "commitsDenied"       -> commitsDenied.asJson,
+        "decisionsAllow"      -> decisionsAllow.asJson,
+        "decisionsAsk"        -> decisionsAsk.asJson,
+        "decisionsDeny"       -> decisionsDeny.asJson,
       ),
       "agbom"         -> Json.obj(
         "reA2aVersion" -> ReA2aVersion.asJson,
@@ -866,9 +902,15 @@ final class A2AService(
         "acsVersion"   -> AcsVersion.asJson,
         "mcpWrapped"   -> true.asJson,
         "tlsProfile"   -> "TLSv1.3".asJson,
+        // The transport profile id, beside the negotiated protocol above.
+        "boundaryTlsProfile" -> "re-transport-2026.11".asJson,
+        "directoryAgents"    -> agentIds.asJson,
+        "policyDigest"       -> policyDigestOpt.fold(Json.Null)(Json.fromString),
       ),
       "instanceUuid"  -> instanceUuid.asJson,
     )
+    // Present only when a configured policy failed to load, never null (#1226).
+    policyError.fold(status)(err => status.mapObject(_.add("policyError", err.asJson)))
   }
 
   def listAsks(statusFilter: Option[String] = None): Json = lock.synchronized {
@@ -1153,6 +1195,7 @@ final class A2AService(
       )
       val evalRes = evaluatePolicy(policyOpt, "steps/agentTrigger", evalPayload, clock = Some(clock), nowMs = Some(now))
       decision = evalRes.decision
+      recordDispositionLocked(decision)
       auditEntry = appendSessionAuditLocked(sessionId, "steps/agentTrigger", evalPayload, decision, clock)
       val disposition = decision.hcursor.get[String]("disposition").getOrElse("deny")
       if (disposition == "ask") {
@@ -1346,6 +1389,7 @@ final class A2AService(
       )
       val evalRes = evaluatePolicy(policyOpt, hook, evalPayload, clock = Some(clock), nowMs = Some(now))
       val d = evalRes.decision
+      recordDispositionLocked(d)
       val a = appendSessionAuditLocked(if (sessionId.nonEmpty) sessionId else "default", hook, evalPayload, d, clock)
       val ok = d.hcursor.get[String]("disposition").contains("allow")
       (d, a, ok)
@@ -1488,6 +1532,7 @@ final class A2AService(
         nowMs = Some(now),
       )
       decision = evalRes.decision
+      recordDispositionLocked(decision)
       auditEntry = appendSessionAuditLocked(sessionId, hook, evalPayload, decision, clock)
       disposition = decision.hcursor.get[String]("disposition").getOrElse("deny")
 
@@ -1507,11 +1552,14 @@ final class A2AService(
           )
           val commitRes = evaluatePolicy(policyOpt, "steps/memoryStore", commitPayload, clock = Some(commitClock), nowMs = Some(now))
           commitDecision = commitRes.decision
+          recordDispositionLocked(commitDecision)
           commitAudit = appendSessionAuditLocked(sessionId, "steps/memoryStore", commitPayload, commitDecision, commitClock)
           if (commitDecision.hcursor.get[String]("disposition").contains("allow")) {
             ingressCommitted += 1
+            commitsAllowed += 1
             commitValuesOpt = Some(commitVals)
           } else {
+            commitsDenied += 1
             commitDenied = true
           }
         }
