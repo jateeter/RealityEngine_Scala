@@ -22,6 +22,19 @@ import scala.io.Source
   * against `RealityEngine_CI/conformance/a2a/harness/{jcs.py,policy_eval.py}`.
   */
 object A2AFramework {
+  /** A2A 7.4: the refusal, if any, of an outbound send under RE_TLS (checked
+    * before sending, never with an injected transport).
+    */
+  def tlsRefusal(targetUrl: String, reTlsOn: Boolean, laneOk: Boolean): Option[String] =
+    if (!reTlsOn) None
+    else if (!targetUrl.startsWith("https://")) Some("tls_profile_violation: RE_TLS=on refuses plaintext target URL")
+    else if (!laneOk) Some("tls_profile_violation: RE_TLS=on requires RE_TLS_CA, RE_TLS_CERT, and RE_TLS_KEY")
+    else None
+
+  /** A2A § 7.3's normative pre-send order (RealityEngine_CI#1229). */
+  val EgressPreSendHooks: List[String] =
+    List("steps/sessionStart", "steps/agentTrigger", "steps/userMessage", "steps/turnStart", "steps/toolCallRequest")
+
 
   val ReA2aVersion    = "re-a2a-v0.1"
   val A2aVersion      = "1.0.1"
@@ -1136,234 +1149,262 @@ final class A2AService(
     }
   }
 
+  /** The K4 egress dispatch (A2A_FRAMEWORK_SPEC 7.3 and 7.4,
+    * RealityEngine_CI#1229, on the C++/LSP model). Every call counts once in
+    * dispatchesTotal and once in exactly one outcome, by the status it
+    * returns, early refusals included (#1226).
+    */
   def dispatchA2a(
     request: Json,
     onDispatchStatus: (String, String) => Unit = (_, _) => (),
     transportOpt: Option[(String, Map[String, String], Json) => Json] = None,
   ): Json = {
-    if (!request.isObject) {
-      lock.synchronized { dispatchesTotal += 1; dispatchesFailed += 1 }
-      return Json.obj("status" -> "failed".asJson, "error" -> "dispatch request must be a JSON object".asJson)
-    }
-    val rc = request.hcursor
-    val agentId = rc.get[String]("agentId").getOrElse("")
-    val reqTargetUrl = rc.get[String]("targetUrl").toOption.filter(_.nonEmpty)
-      .orElse(rc.get[String]("url").toOption.filter(_.nonEmpty))
-      .getOrElse("")
-    val skill = rc.get[String]("skill").getOrElse("perception-dispatch")
-    val sessionId = rc.get[String]("contextId").toOption.filter(_.nonEmpty)
-      .orElse(rc.get[String]("sessionId").toOption.filter(_.nonEmpty))
-      .getOrElse("default")
-    val preparer = rc.get[String]("preparer").toOption.filter(_.nonEmpty).getOrElse(instanceUuid)
-    val requiresApproval = rc.get[Boolean]("requiresApproval").getOrElse(false)
-    val attempt = rc.get[Long]("attempt").getOrElse(1L)
-
-    val agentMeta = if (agentId.nonEmpty) resolveAgent(agentId) else None
-    val targetUrl = if (reqTargetUrl.nonEmpty) reqTargetUrl
-      else agentMeta.flatMap(_.hcursor.get[String]("url").toOption).getOrElse("")
-
-    var dispatchId = rc.get[String]("dispatchId").getOrElse("")
-    var decision = Json.Null
-    var auditEntry = Json.Null
-    var askId = ""
-    var seqNum = 0L
-
+    val out = dispatchA2aUncounted(request, onDispatchStatus, transportOpt)
     lock.synchronized {
       dispatchesTotal += 1
-      sequenceCounter += 1L
-      seqNum = sequenceCounter
-      if (dispatchId.isEmpty) dispatchId = s"disp-$seqNum"
-      val now = System.currentTimeMillis()
-      val clock = Json.obj("instance" -> instanceUuid.asJson, "lamport" -> seqNum.asJson, "step" -> seqNum.asJson)
-      val extDisp = Json.obj(
-        "dispatchId"       -> dispatchId.asJson,
-        "preparer"         -> preparer.asJson,
-        "requiresApproval" -> requiresApproval.asJson,
-        "agentId"          -> agentId.asJson,
-        "skill"            -> skill.asJson,
-        "instanceUuid"     -> instanceUuid.asJson,
-      )
-      val evalPayload = Json.obj(
-        "request" -> Json.obj(
-          "requestId"   -> s"trig-$dispatchId-$attempt".asJson,
-          "sessionId"   -> sessionId.asJson,
-          "nonce"       -> rc.get[String]("nonce").getOrElse("").asJson,
-          "timestampMs" -> now.asJson,
-        ),
+      out.hcursor.get[String]("status").getOrElse("failed") match {
+        case "delivered"            => dispatchesDelivered += 1
+        case "parked" | "pending"   => dispatchesParked += 1
+        case _                      => dispatchesFailed += 1
+      }
+    }
+    out
+  }
+
+  private def dispatchA2aUncounted(
+    request: Json,
+    onDispatchStatus: (String, String) => Unit,
+    transportOpt: Option[(String, Map[String, String], Json) => Json],
+  ): Json = {
+    if (!request.isObject) {
+      return Json.obj("status" -> "failed".asJson, "error" -> "dispatch request must be an object".asJson)
+    }
+    val rc = request.hcursor
+    def text(key: String): Option[String] = rc.get[String](key).toOption.filter(_.nonEmpty)
+    val dispatchId = text("dispatchId").getOrElse("")
+    if (dispatchId.isEmpty) {
+      return Json.obj("status" -> "failed".asJson, "error" -> "dispatchId is required".asJson)
+    }
+    val attempt = rc.get[Long]("attempt").getOrElse(1L)
+    val agentId = text("agentId").getOrElse("")
+    val targetUrl = text("targetUrl")
+      .orElse(if (agentId.nonEmpty) resolveAgent(agentId).flatMap(_.hcursor.get[String]("url").toOption).filter(_.nonEmpty) else None)
+      .getOrElse("")
+    if (targetUrl.isEmpty) {
+      onDispatchStatus(dispatchId, "failed")
+      return Json.obj("dispatchId" -> dispatchId.asJson, "status" -> "failed".asJson, "error" -> "agent_directory_unresolved".asJson)
+    }
+    val uuid = instanceUuid
+    val preparer = text("preparer").getOrElse(uuid)
+    val skill = text("skill").getOrElse("respond")
+    val prompt = text("prompt").getOrElse("Execute RealityEngine step")
+    val contextId = text("contextId").getOrElse(s"re:$uuid:$dispatchId")
+    val messageId = s"re:$uuid:$dispatchId:$attempt"
+
+    val extRaw = rc.downField("extension").focus.filter(_.isObject).flatMap(_.asObject).getOrElse(JsonObject.empty)
+    val withProfile = if (extRaw.contains("profile")) extRaw else extRaw.add("profile", Json.arr("dispatch".asJson))
+    val dispBase = withProfile("dispatch").flatMap(_.asObject).getOrElse(JsonObject.empty)
+      .add("instanceUuid", uuid.asJson)
+      .add("dispatchId", dispatchId.asJson)
+      .add("skill", skill.asJson)
+      .add("preparer", preparer.asJson)
+    val dispObj = rc.downField("requiresApproval").focus.filter(_.isBoolean) match {
+      case Some(ra) => dispBase.add("requiresApproval", ra)
+      case None     => dispBase
+    }
+    val withDispatch = withProfile.add("dispatch", Json.fromJsonObject(dispObj))
+    val extension = Json.fromJsonObject(
+      if (withDispatch.contains("context")) withDispatch
+      else withDispatch.add("context", Json.obj("scope" -> "dispatch".asJson, "contextId" -> contextId.asJson))
+    )
+    if (containsForbiddenTokenKey(extension)) {
+      onDispatchStatus(dispatchId, "failed")
+      return Json.obj("dispatchId" -> dispatchId.asJson, "status" -> "failed".asJson, "error" -> "token_in_extension_forbidden".asJson)
+    }
+
+    // 7.3: the five pre-send hooks in order, each decided against the same
+    // payload with requestId <messageId>:<hook>. allow goes on, modify carries
+    // its redaction forward, and deny, ask or defer stops the dispatch at that
+    // hook; a hook not reached is not recorded.
+    var preDecision = Json.Null
+    var openEntry = Json.Null
+    var disposition = "allow"
+    var stopHook = ""
+    var askId = ""
+    var sendPrompt = prompt
+    lock.synchronized {
+      var payload = Json.obj(
+        "request"   -> Json.obj("sessionId" -> dispatchId.asJson, "nonce" -> "".asJson, "timestampMs" -> System.currentTimeMillis().asJson),
         "caller"    -> rc.downField("caller").focus.filter(_.isObject).getOrElse(Json.obj("service" -> "perception-engine".asJson)),
-        "extension" -> Json.obj("dispatch" -> extDisp),
+        "target"    -> Json.obj("agentId" -> agentId.asJson, "url" -> targetUrl.asJson),
+        "prompt"    -> Json.obj("text" -> prompt.asJson),
+        "extension" -> extension,
       )
-      val evalRes = evaluatePolicy(policyOpt, "steps/agentTrigger", evalPayload, clock = Some(clock), nowMs = Some(now))
-      decision = evalRes.decision
-      recordDispositionLocked(decision)
-      auditEntry = appendSessionAuditLocked(sessionId, "steps/agentTrigger", evalPayload, decision, clock)
-      val disposition = decision.hcursor.get[String]("disposition").getOrElse("deny")
+      val hooks = EgressPreSendHooks.iterator
+      while (hooks.hasNext && stopHook.isEmpty) {
+        val hook = hooks.next()
+        sequenceCounter += 1L
+        val clock = Json.obj("instance" -> uuid.asJson, "lamport" -> sequenceCounter.asJson, "step" -> sequenceCounter.asJson)
+        val evalPayload = payload.hcursor.downField("request")
+          .withFocus(_.mapObject(_.add("requestId", s"$messageId:$hook".asJson))).top.getOrElse(payload)
+        val evalRes = evaluatePolicy(policyOpt, hook, evalPayload, clock = Some(clock), nowMs = Some(System.currentTimeMillis()))
+        preDecision = evalRes.decision
+        recordDispositionLocked(preDecision)
+        openEntry = appendSessionAuditLocked(dispatchId, hook, evalPayload, preDecision, clock)
+        disposition = preDecision.hcursor.get[String]("disposition").getOrElse("deny")
+        if (disposition == "modify") {
+          payload = evalRes.effectivePayload
+          payload.hcursor.downField("prompt").get[String]("text").foreach(t => sendPrompt = t)
+        } else if (disposition == "deny" || disposition == "ask" || disposition == "defer") {
+          stopHook = hook
+        }
+      }
       if (disposition == "ask") {
-        askId = s"ask-$seqNum"
-        val askObj = Json.obj(
+        askId = s"ask-$sequenceCounter"
+        asks(askId) = Json.obj(
           "askId"        -> askId.asJson,
           "dispatchId"   -> dispatchId.asJson,
-          "sessionId"    -> sessionId.asJson,
-          "hook"         -> "steps/agentTrigger".asJson,
-          "reason"       -> decision.hcursor.get[String]("reason").getOrElse("").asJson,
-          "requestHash"  -> auditEntry.hcursor.downField("requestHash").focus.getOrElse(Json.Null),
-          "policyDigest" -> decision.hcursor.downField("policyDigest").focus.getOrElse(Json.Null),
+          "sessionId"    -> dispatchId.asJson,
+          "hook"         -> stopHook.asJson,
+          "reason"       -> preDecision.hcursor.get[String]("reason").getOrElse("").asJson,
+          "requestHash"  -> openEntry.hcursor.downField("requestHash").focus.getOrElse(Json.Null),
+          "policyDigest" -> preDecision.hcursor.downField("policyDigest").focus.getOrElse(Json.Null),
           "preparer"     -> preparer.asJson,
           "status"       -> "pending".asJson,
         )
-        asks(askId) = askObj
         askOrder += askId
-        while (askOrder.size > 256) {
-          asks.remove(askOrder.remove(0))
-        }
-        dispatchesParked += 1
-        onDispatchStatus(dispatchId, "parked")
+        while (askOrder.size > 256) asks.remove(askOrder.remove(0))
+      }
+    }
+    val openChain = openEntry.hcursor.downField("chainHash").focus.getOrElse(Json.Null)
+    disposition match {
+      case "deny" =>
+        onDispatchStatus(dispatchId, "failed")
         return Json.obj(
-          "status"     -> "parked".asJson,
           "dispatchId" -> dispatchId.asJson,
-          "askId"      -> askId.asJson,
-          "decision"   -> decision,
-          "audit"      -> auditEntry,
-        )
-      }
-      if (disposition == "defer") {
-        dispatchesParked += 1
-        onDispatchStatus(dispatchId, "parked")
-        return Json.obj("status" -> "parked".asJson, "dispatchId" -> dispatchId.asJson, "decision" -> decision, "audit" -> auditEntry)
-      }
-      if (disposition == "deny") {
-        dispatchesFailed += 1
-        onDispatchStatus(dispatchId, "failed")
-        return Json.obj("status" -> "failed".asJson, "dispatchId" -> dispatchId.asJson, "error" -> "policy_denied".asJson, "decision" -> decision, "audit" -> auditEntry)
-      }
-    }
-
-    if (targetUrl.isEmpty) {
-      lock.synchronized { dispatchesFailed += 1 }
-      onDispatchStatus(dispatchId, "failed")
-      return Json.obj("status" -> "failed".asJson, "dispatchId" -> dispatchId.asJson, "error" -> "missing_target_url".asJson, "audit" -> auditEntry)
-    }
-
-    val agentMtls = agentMeta.exists(_.hcursor.get[Boolean]("mtls").getOrElse(false))
-    val tlsRequired = tlsProfileActive || agentMtls
-    if (tlsRequired && !targetUrl.toLowerCase.startsWith("https://")) {
-      lock.synchronized { dispatchesFailed += 1 }
-      onDispatchStatus(dispatchId, "failed")
-      return Json.obj(
-        "status"     -> "failed".asJson,
-        "dispatchId" -> dispatchId.asJson,
-        "error"      -> "tls_profile_violation: HTTPS required when RE_TLS=on or mtls=true".asJson,
-        "audit"      -> auditEntry,
-      )
-    }
-    if (transportOpt.isEmpty && tlsRequired && envGet("RE_TLS").equalsIgnoreCase("on")) {
-      val ca = envGet("RE_TLS_CA")
-      val cert = envGet("RE_TLS_CERT")
-      val key = envGet("RE_TLS_KEY")
-      if (ca.isEmpty || cert.isEmpty || key.isEmpty ||
-          !Files.isRegularFile(Paths.get(ca)) ||
-          !Files.isRegularFile(Paths.get(cert)) ||
-          !Files.isRegularFile(Paths.get(key))) {
-        lock.synchronized { dispatchesFailed += 1 }
-        onDispatchStatus(dispatchId, "failed")
-        return Json.obj(
           "status"     -> "failed".asJson,
-          "dispatchId" -> dispatchId.asJson,
-          "error"      -> "tls_profile_violation: missing mTLS CA/cert/key under RE_TLS=on".asJson,
-          "audit"      -> auditEntry,
+          "error"      -> s"acs:deny:$stopHook:${preDecision.hcursor.get[String]("reason").getOrElse("")}".asJson,
+          "chainHash"  -> openChain,
+          "decision"   -> preDecision,
         )
-      }
+      case "ask" | "defer" =>
+        onDispatchStatus(dispatchId, "parked")
+        val parked = Json.obj(
+          "dispatchId" -> dispatchId.asJson,
+          "status"     -> "parked".asJson,
+          "chainHash"  -> openChain,
+          "decision"   -> preDecision,
+        )
+        return if (disposition == "ask") parked.mapObject(_.add("askId", askId.asJson)) else parked
+      case _ => ()
     }
 
-    val messageId = s"re:$instanceUuid:$dispatchId:$attempt"
-    val baseExt = Json.obj(
-      "dispatch" -> Json.obj(
-        "dispatchId"   -> dispatchId.asJson,
-        "preparer"     -> preparer.asJson,
-        "instanceUuid" -> instanceUuid.asJson,
-        "agentId"      -> agentId.asJson,
-        "skill"        -> skill.asJson,
-      ),
-      "context" -> Json.obj("scope" -> "dispatch".asJson, "contextId" -> sessionId.asJson),
-    )
-    val parts = rc.downField("parts").focus.filter(_.isArray).getOrElse(
-      rc.downField("payload").focus.map(p => Json.arr(Json.obj("data" -> p))).getOrElse(Json.arr())
-    )
+    // 7.4: the message.
     val rpc = Json.obj(
       "jsonrpc" -> "2.0".asJson,
       "id"      -> messageId.asJson,
-      "method"  -> "message/send".asJson,
+      "method"  -> "SendMessage".asJson,
       "params"  -> Json.obj(
         "message" -> Json.obj(
           "messageId" -> messageId.asJson,
-          "contextId" -> sessionId.asJson,
-          "role"      -> "user".asJson,
-          "parts"     -> parts,
-          "metadata"  -> Json.obj(ExtensionUri -> baseExt),
-        )
+          "role"      -> "ROLE_USER".asJson,
+          "contextId" -> contextId.asJson,
+          "parts"     -> Json.arr(Json.obj("text" -> sendPrompt.asJson)),
+          "metadata"  -> Json.obj(ExtensionUri -> extension),
+        ),
+        "configuration" -> Json.obj(),
       ),
     )
     val headers = Map("A2A-Version" -> "1.0", "A2A-Extensions" -> ExtensionUri)
-    val transportFn = transportOpt.getOrElse(defaultHttpTransport _)
-
-    val respJson = try {
-      transportFn(targetUrl, headers, rpc)
-    } catch {
-      case e: Exception =>
-        lock.synchronized { dispatchesFailed += 1 }
-        onDispatchStatus(dispatchId, "failed")
-        return Json.obj(
-          "status"     -> "failed".asJson,
-          "dispatchId" -> dispatchId.asJson,
-          "messageId"  -> messageId.asJson,
-          "targetUrl"  -> targetUrl.asJson,
-          "error"      -> s"transport_error: ${e.getMessage}".asJson,
-          "audit"      -> auditEntry,
-        )
+    def fail(error: String): Json = {
+      onDispatchStatus(dispatchId, "failed")
+      Json.obj("dispatchId" -> dispatchId.asJson, "status" -> "failed".asJson, "error" -> error.asJson, "chainHash" -> openChain)
+    }
+    val respJson = transportOpt match {
+      case Some(tx) =>
+        try tx(targetUrl, headers, rpc)
+        catch { case e: Exception => return fail(s"a2a:transport:${e.getMessage}") }
+      case None =>
+        A2AFramework.tlsRefusal(targetUrl, Set("on", "true", "1").contains(envGet("RE_TLS").toLowerCase), laneMaterialPresent) match {
+          case Some(refusal) => return fail(refusal)
+          case None => ()
+        }
+        val endpoint = if (targetUrl.endsWith("/")) targetUrl + "a2a" else targetUrl + "/a2a"
+        try defaultHttpTransport(endpoint, headers, rpc)
+        catch { case e: Exception => return fail(s"a2a:transport:${e.getMessage}") }
     }
 
-    val hasRpcErr = respJson.hcursor.downField("error").focus.exists(!_.isNull)
-    val stateStr = respJson.hcursor.downField("result").downField("task").downField("status").get[String]("state").toOption
-      .orElse(respJson.hcursor.downField("result").downField("status").get[String]("state").toOption)
-      .getOrElse("")
-    val mappedStatus =
-      if (hasRpcErr || stateStr == "TASK_STATE_FAILED" || stateStr == "TASK_STATE_CANCELED" || stateStr == "TASK_STATE_REJECTED") {
-        "failed"
-      } else if (stateStr == "TASK_STATE_INPUT_REQUIRED" || stateStr == "TASK_STATE_AUTH_REQUIRED") {
-        "parked"
-      } else {
-        "delivered"
-      }
+    // 7.4: the reply's state maps to the ledger status.
+    val taskObj = respJson.hcursor.downField("result").downField("task").focus.filter(_.isObject)
+    var ledgerStatus = "failed"
+    var errMsg = ""
+    var taskId = ""
+    var outContextId = contextId
+    taskObj match {
+      case Some(task) =>
+        val tc = task.hcursor
+        taskId = tc.get[String]("id").getOrElse("")
+        tc.get[String]("contextId").toOption.filter(_.nonEmpty).foreach(c => outContextId = c)
+        tc.downField("status").get[String]("state").getOrElse("") match {
+          case "TASK_STATE_COMPLETED" | "completed"           => ledgerStatus = "delivered"
+          case "TASK_STATE_INPUT_REQUIRED" | "input-required" => ledgerStatus = "parked"
+          case "TASK_STATE_CANCELED" | "canceled"             => errMsg = "a2a:canceled"
+          case "TASK_STATE_REJECTED" | "rejected"             => errMsg = "a2a:rejected"
+          case other                                          => errMsg = s"a2a:failed:$other"
+        }
+      case None =>
+        errMsg = respJson.hcursor.downField("error").focus.filter(_.isObject) match {
+          case Some(e) => s"a2a:rpc:${e.hcursor.get[String]("message").toOption.filter(_.nonEmpty).getOrElse("error")}"
+          case None    => "a2a:http:200"
+        }
+    }
 
-    val deliveryAudit = lock.synchronized {
-      mappedStatus match {
-        case "delivered" => dispatchesDelivered += 1
-        case "parked"    => dispatchesParked += 1
-        case _           => dispatchesFailed += 1
-      }
+    // 7.4: steps/toolCallResult, decided once on every reply.
+    val sealEntry = lock.synchronized {
       sequenceCounter += 1L
-      val s2 = sequenceCounter
-      val clock2 = Json.obj("instance" -> instanceUuid.asJson, "lamport" -> s2.asJson, "step" -> s2.asJson)
-      val rec2 = Json.obj(
-        "hook"         -> "steps/dispatchDelivery".asJson,
-        "disposition"  -> (if (mappedStatus == "failed") "deny" else "allow").asJson,
-        "reason"       -> mappedStatus.asJson,
-        "policyDigest" -> policyDigestOpt.getOrElse(GenesisPrevHash).asJson,
-        "requestId"    -> messageId.asJson,
-        "sessionId"    -> sessionId.asJson,
-        "clock"        -> clock2,
+      val rClock = Json.obj("instance" -> uuid.asJson, "lamport" -> sequenceCounter.asJson, "step" -> sequenceCounter.asJson)
+      val rNow = System.currentTimeMillis()
+      val rPayload = Json.obj(
+        "request" -> Json.obj(
+          "requestId"   -> s"$messageId:result".asJson,
+          "sessionId"   -> dispatchId.asJson,
+          "nonce"       -> "".asJson,
+          "timestampMs" -> rNow.asJson,
+        ),
+        "ledgerStatus" -> ledgerStatus.asJson,
       )
-      appendSessionAuditLocked(sessionId, "steps/dispatchDelivery", rpc, rec2, clock2)
+      val rDecision = evaluatePolicy(policyOpt, "steps/toolCallResult", rPayload, clock = Some(rClock), nowMs = Some(rNow)).decision
+      recordDispositionLocked(rDecision)
+      val entry = appendSessionAuditLocked(dispatchId, "steps/toolCallResult", rPayload, rDecision, rClock)
+      if (!rDecision.hcursor.get[String]("disposition").toOption.contains("allow")) {
+        ledgerStatus = "failed"
+        errMsg = "acs:deny:steps/toolCallResult"
+      }
+      entry
     }
-    onDispatchStatus(dispatchId, mappedStatus)
-    Json.obj(
-      "status"     -> mappedStatus.asJson,
-      "dispatchId" -> dispatchId.asJson,
-      "messageId"  -> messageId.asJson,
-      "targetUrl"  -> targetUrl.asJson,
-      "response"   -> respJson,
-      "audit"      -> deliveryAudit,
+    onDispatchStatus(dispatchId, ledgerStatus)
+    val chainHash = sealEntry.hcursor.downField("chainHash").focus.getOrElse(Json.Null)
+    val base = JsonObject(
+      "dispatchId"      -> dispatchId.asJson,
+      "status"          -> ledgerStatus.asJson,
+      "messageId"       -> messageId.asJson,
+      "contextId"       -> outContextId.asJson,
+      "taskId"          -> taskId.asJson,
+      "chainHash"       -> chainHash,
+      "providerReceipt" -> Json.obj(
+        "externalRunId" -> taskId.asJson,
+        "contextId"     -> outContextId.asJson,
+        "agentUrl"      -> targetUrl.asJson,
+        "chainHash"     -> chainHash,
+      ),
     )
+    val withErr = if (errMsg.nonEmpty) base.add("error", errMsg.asJson) else base
+    Json.fromJsonObject(taskObj.fold(withErr)(t => withErr.add("task", t)))
+  }
+
+  private def laneMaterialPresent: Boolean = {
+    val paths = Seq(envGet("RE_TLS_CA"), envGet("RE_TLS_CERT"), envGet("RE_TLS_KEY"))
+    paths.forall(p => p.nonEmpty && Files.isRegularFile(Paths.get(p)))
   }
 
   def wrapMcpCall(
