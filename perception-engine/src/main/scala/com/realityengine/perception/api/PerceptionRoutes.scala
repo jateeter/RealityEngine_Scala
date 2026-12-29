@@ -1157,9 +1157,10 @@ class PerceptionRoutes(
           case Right(ps) if ps.nonEmpty =>
             val machineResults = parsed.hcursor.downField("machineResults").focus.getOrElse(Json.Null)
             val nextPs         = VectorAggregator.aggregate(ps, machineResults)
-            engine.updateFromPerceptualSpace(CloneComposition.fold(nextPs,clones))
+            engine.publishReply(CloneComposition.fold(nextPs,clones),
+              OsreFold.cellsWithMachine(parsed, machineCorpus.get().foldOperator))
             engine.synchronized {clonePrevious=clones}
-          case _ =>
+          case _ => engine.setOsreFoldCells(OsreFold.cellsWithMachine(parsed, machineCorpus.get().foldOperator))
         }
         // The OSRE cells this push produced, read before the reply is narrowed
         // (ARBITER_CONTRACT.md §4.4b).
@@ -1170,7 +1171,6 @@ class PerceptionRoutes(
         injectMutations()
         // The step's K-line facts go to the frame starter, off the push path (#972).
         frameStarter.enqueue(parsed)
-        engine.setOsreFoldCells(OsreFold.cellsWithMachine(parsed, machineCorpus.get().foldOperator))
 
         // Consume the Reality Engine's mergeBatch; do not rebuild it.
         //
@@ -1584,6 +1584,20 @@ class PerceptionRoutes(
     path("api" / "sources" / Segment) { id =>
       concat(
         patch { entity(as[Json]) { body =>
+          if (body.hcursor.downField("reconcileExpired").succeeded) {
+            if (engine.getSource(id).isEmpty) complete(StatusCodes.NotFound -> Json.obj("error" -> "Source not found".asJson))
+            else {
+              val retired = if (body.asObject.exists(_.size == 1))
+                engine.reconcileExpiredSource(id, body.hcursor.downField("reconcileExpired").focus.get) else None
+              retired match {
+                case None => complete(StatusCodes.Conflict -> Json.obj("error" -> "Source reconciliation precondition failed".asJson))
+                case Some(source) => onComplete(saveAndBroadcast()) { _ =>
+                  complete(Json.obj("source" -> engine.reported(source).asJson, "reconciliation" -> Json.obj(
+                    "version" -> 1.asJson, "scope" -> "SOURCE_REGION".asJson, "cacheFence" -> true.asJson, "sensorWritesReplayed" -> 0.asJson)))
+                }
+              }
+            }
+          } else {
           engine.getSource(id) match {
             case None =>
               complete(StatusCodes.NotFound -> Json.obj("error" -> "Source not found".asJson))
@@ -1626,6 +1640,7 @@ class PerceptionRoutes(
                     complete(Json.obj("source" -> engine.reported(updated).asJson))
                   }
               }
+          }
           }
         }},
         delete {
