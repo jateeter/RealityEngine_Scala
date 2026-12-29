@@ -702,6 +702,90 @@ class PerceptionRoutes(
     record
   }
 
+  /** The configured integrations, `{id, kind, enabled}` in file order, and
+    * whether the file loaded (with its error when it did not).
+    */
+  private lazy val configuredIntegrations: (Boolean, Option[String], Vector[Json]) = {
+    val cfgPath = sys.env.getOrElse("INTEGRATIONS_CONFIG", "config/integrations.json")
+    try {
+      val src  = scala.io.Source.fromFile(cfgPath)
+      val text = try src.mkString finally src.close()
+      io.circe.parser.parse(text) match {
+        case Left(err) => (false, Some(err.message), Vector.empty)
+        case Right(json) =>
+          val items = json.hcursor.downField("integrations").as[Vector[Json]].getOrElse(Vector.empty).map { item =>
+            val c = item.hcursor
+            Json.obj(
+              "enabled" -> c.get[Boolean]("enabled").getOrElse(false).asJson,
+              "id"      -> c.get[String]("id").getOrElse("").asJson,
+              "kind"    -> c.get[String]("kind").getOrElse("").asJson,
+            )
+          }
+          (true, None, items)
+      }
+    } catch { case e: Exception => (false, Some(String.valueOf(e.getMessage)), Vector.empty) }
+  }
+
+  /** `GET /api/integrations/status`: the summary of the loaded
+    * INTEGRATIONS_CONFIG, byte-compared 5-of-5 (RealityEngine_CI SURFACE_SPEC.md
+    * "A2A Framework Surface", owner ruling RealityEngine_CI#1226). Each
+    * integration's sub-object is its configuration summary; probe results and
+    * contracts stay on its own status route.
+    */
+  private def integrationsStatusJson: Json = {
+    val (loaded, error, integrations) = configuredIntegrations
+    val mappings = sourceMappings.toVector.sortBy(_._1).map { case (id, m) =>
+      val c = m.hcursor
+      Json.obj(
+        "id"               -> id.asJson,
+        "region"           -> c.downField("region").focus.filter(_.isObject).getOrElse(Json.Null),
+        "sensorId"         -> c.get[String]("sensorId").getOrElse("").asJson,
+        "sensorIdTemplate" -> c.get[String]("sensorIdTemplate").getOrElse("").asJson,
+        "ttlMs"            -> c.downField("ttlMs").focus.filter(_.isNumber).getOrElse(Json.Null),
+      )
+    }
+    Json.obj(
+      "loaded"             -> loaded.asJson,
+      "path"               -> sys.env.getOrElse("INTEGRATIONS_CONFIG", "config/integrations.json").asJson,
+      "error"              -> error.fold(Json.Null)(Json.fromString),
+      "integrationCount"   -> integrations.size.asJson,
+      "sourceMappingCount" -> mappings.size.asJson,
+      "integrations"       -> Json.arr(integrations: _*),
+      "sourceMappings"     -> Json.arr(mappings: _*),
+      "completionEndpoint" -> "/api/integrations/completions".asJson,
+      "ollama"             -> Json.obj(
+        "baseUrl"                   -> ollamaBaseUrl.asJson,
+        "completionSourceMappingId" -> ollamaCompletionSourceMappingId.asJson,
+        "dispatchEndpoint"          -> "/api/integrations/ollama/dispatch".asJson,
+        "model"                     -> ollamaModel.asJson,
+        "statusEndpoint"            -> "/api/integrations/ollama/status".asJson,
+      ),
+      "openai"             -> Json.obj(
+        "baseUrl"                   -> openAiBaseUrl.asJson,
+        "completionSourceMappingId" -> openAiCompletionSourceMappingId.asJson,
+        "dispatchEndpoint"          -> "/api/integrations/openai/dispatch".asJson,
+        "hasApiKey"                 -> openAiApiKey.isDefined.asJson,
+        "model"                     -> openAiModel.asJson,
+        "statusEndpoint"            -> "/api/integrations/openai/status".asJson,
+      ),
+      "acp"                -> acpStatusJson,
+      "healthkit"          -> Json.obj(
+        "bridgeId"        -> hkBridgeId.asJson,
+        "ingestEndpoint"  -> "/api/integrations/healthkit/ingest".asJson,
+        "registryKey"     -> "healthkit:<typeIdentifier>".asJson,
+        "statusEndpoint"  -> "/api/integrations/healthkit/status".asJson,
+        "tokenConfigured" -> hkBridgeToken.isDefined.asJson,
+      ),
+      "carekit"            -> Json.obj(
+        "bridgeId"               -> ckBridgeId.asJson,
+        "defaultSourceMappingId" -> ckDefaultMappingId.asJson,
+        "ingestEndpoint"         -> "/api/integrations/carekit/ingest".asJson,
+        "statusEndpoint"         -> "/api/integrations/carekit/status".asJson,
+        "tokenConfigured"        -> ckBridgeToken.isDefined.asJson,
+      ),
+    )
+  }
+
   private def acpStatusJson: Json = Json.obj(
     "enabled"                   -> acpCfgEnabled.asJson,
     "platform"                  -> acpCfgPlatform.asJson,
@@ -1683,15 +1767,7 @@ class PerceptionRoutes(
 
     // ── Integrations ─────────────────────────────────────────────────────────
     path("api" / "integrations" / "status") {
-      get { complete(Json.obj(
-        "loaded"             -> sourceMappings.nonEmpty.asJson,
-        "path"               -> sys.env.getOrElse("INTEGRATIONS_CONFIG", "config/integrations.json").asJson,
-        "error"              -> Json.Null,
-        "integrationCount"   -> sourceMappings.size.asJson,
-        "sourceMappings"     -> Json.arr(sourceMappings.values.toSeq: _*),
-        "integrations"       -> Json.arr(sourceMappings.keys.map(Json.fromString).toSeq: _*),
-        "completionEndpoint" -> "/api/integrations/completions".asJson
-      )) }
+      get { complete(integrationsStatusJson) }
     },
     path(".well-known" / "agent-card.json") {
       get {

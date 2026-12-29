@@ -404,5 +404,66 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
       st.hcursor.downField("telemetry").get[Long]("mcpCallsTotal").getOrElse(0L) should be >= 1L
       st.hcursor.downField("agbom").get[Boolean]("mcpWrapped").toOption shouldBe Some(true)
     }
+
+    // RealityEngine_CI#1226 (owner ruling 2026-12-29): the default policy is
+    // A2A_FRAMEWORK_SPEC 7.2's document (golden vector V-G6), and both status
+    // routes have exactly SURFACE_SPEC's shapes.
+    "run the A2A_FRAMEWORK_SPEC 7.2 default policy (#1226)" in {
+      val default = A2AFramework.defaultPolicy()
+      policyDigest(default) shouldBe "f01637e5cc69704e65bab224499794708f55abb727ef1cdb955190055963d348"
+      val clock = Json.obj("instance" -> "inst-cpp-1-0001".asJson, "lamport" -> 300.asJson, "step" -> 1.asJson)
+      for {
+        hook <- Seq("steps/agentTrigger", "steps/userMessage", "steps/toolCallRequest", "steps/memoryStore")
+        req  <- Seq(true, false)
+      } {
+        val payload = Json.obj(
+          "request"   -> Json.obj("requestId" -> "req-default".asJson, "sessionId" -> "disp-default".asJson),
+          "caller"    -> Json.obj("service" -> "localLangChainStack".asJson),
+          "extension" -> Json.obj("dispatch" -> Json.obj("dispatchId" -> "disp-default".asJson, "requiresApproval" -> req.asJson)),
+        )
+        val want = if (req && hook != "steps/memoryStore") "ask" else "allow"
+        withClue(s"$hook requiresApproval=$req: ") {
+          evaluatePolicy(Some(default), hook, payload, clock = Some(clock)).decision
+            .hcursor.get[String]("disposition").toOption shouldBe Some(want)
+        }
+      }
+    }
+
+    "serve the SURFACE_SPEC a2a/status and integrations/status shapes (#1226)" in {
+      def keys(j: Json): String = j.asObject.map(_.keys.toVector.sorted.mkString(",")).getOrElse("")
+      val svc = new A2AService("inst-scala-status-1226", 5700, Map.empty)
+      val st  = svc.statusJson()
+      keys(st) shouldBe "a2aVersion,acsVersion,agbom,directory,enabled,instanceUuid,openSessions,participation,policyDigest,reA2aVersion,telemetry"
+      keys(st.hcursor.downField("agbom").focus.get) shouldBe
+        "a2aVersion,acsVersion,boundaryTlsProfile,directoryAgents,mcpWrapped,policyDigest,reA2aVersion,tlsProfile"
+      keys(st.hcursor.downField("telemetry").focus.get) shouldBe
+        "commitsAllowed,commitsDenied,decisionsAllow,decisionsAsk,decisionsDeny,dispatchesDelivered,dispatchesFailed,dispatchesParked,dispatchesTotal,ingressCommitted,ingressTotal,mcpCallsTotal"
+      val missing = Files.createTempDirectory("scala-pe-1226").resolve("absent.json").toString
+      val bad = new A2AService("inst-scala-status-1226b", 5700, Map("RE_A2A_POLICY_PATH" -> missing)).statusJson()
+      bad.hcursor.get[String]("policyError").isRight shouldBe true
+
+      val tmpDir = Files.createTempDirectory("scala-pe-1226-routes")
+      val peRoutes = new PerceptionRoutes(
+        engine           = new PerceptionEngine(64),
+        store            = new SourceStore(tmpDir.toString),
+        broadcastActor   = TestProbe().ref,
+        realityEngineUrl = "https://127.0.0.1:5001",
+        auditCfg         = AuditConfig(enabled = false, level = 0, service = "perception-engine"),
+      )
+      Get("/api/integrations/status") ~> peRoutes.routes ~> check {
+        status shouldBe StatusCodes.OK
+        val body = responseAs[Json]
+        keys(body) shouldBe "acp,carekit,completionEndpoint,error,healthkit,integrationCount,integrations,loaded,ollama,openai,path,sourceMappingCount,sourceMappings"
+        val mappings = body.hcursor.downField("sourceMappings").as[Vector[Json]].getOrElse(Vector.empty)
+        body.hcursor.get[Int]("sourceMappingCount").toOption shouldBe Some(mappings.size)
+        val ids = mappings.flatMap(_.hcursor.get[String]("id").toOption)
+        ids shouldBe ids.sorted
+        mappings.headOption.foreach(m => keys(m) shouldBe "id,region,sensorId,sensorIdTemplate,ttlMs")
+        keys(body.hcursor.downField("healthkit").focus.get) shouldBe "bridgeId,ingestEndpoint,registryKey,statusEndpoint,tokenConfigured"
+        keys(body.hcursor.downField("carekit").focus.get) shouldBe "bridgeId,defaultSourceMappingId,ingestEndpoint,statusEndpoint,tokenConfigured"
+        keys(body.hcursor.downField("ollama").focus.get) shouldBe "baseUrl,completionSourceMappingId,dispatchEndpoint,model,statusEndpoint"
+        keys(body.hcursor.downField("openai").focus.get) shouldBe "baseUrl,completionSourceMappingId,dispatchEndpoint,hasApiKey,model,statusEndpoint"
+      }
+    }
   }
 }
