@@ -22,6 +22,10 @@ import scala.io.Source
   * against `RealityEngine_CI/conformance/a2a/harness/{jcs.py,policy_eval.py}`.
   */
 object A2AFramework {
+  /** A2A § 7.3's normative pre-send order (RealityEngine_CI#1229). */
+  val EgressPreSendHooks: List[String] =
+    List("steps/sessionStart", "steps/agentTrigger", "steps/userMessage", "steps/turnStart", "steps/toolCallRequest")
+
 
   val ReA2aVersion    = "re-a2a-v0.1"
   val A2aVersion      = "1.0.1"
@@ -1183,28 +1187,49 @@ final class A2AService(
         "skill"            -> skill.asJson,
         "instanceUuid"     -> instanceUuid.asJson,
       )
-      val evalPayload = Json.obj(
+      val prompt = rc.get[String]("prompt").toOption.filter(_.nonEmpty).getOrElse("Execute RealityEngine step")
+      val messageId = s"re:$instanceUuid:$dispatchId:$attempt"
+      // A2A § 7.3 (RealityEngine_CI#1229): the five pre-send hooks in order,
+      // each decided against the same payload with requestId <messageId>:<hook>.
+      // allow goes on, modify carries its redaction forward, and deny, ask or
+      // defer stops the dispatch at that hook; a hook not reached is not recorded.
+      var payload = Json.obj(
         "request" -> Json.obj(
-          "requestId"   -> s"trig-$dispatchId-$attempt".asJson,
           "sessionId"   -> sessionId.asJson,
           "nonce"       -> rc.get[String]("nonce").getOrElse("").asJson,
           "timestampMs" -> now.asJson,
         ),
         "caller"    -> rc.downField("caller").focus.filter(_.isObject).getOrElse(Json.obj("service" -> "perception-engine".asJson)),
+        "target"    -> Json.obj("agentId" -> agentId.asJson, "url" -> targetUrl.asJson),
+        "prompt"    -> Json.obj("text" -> prompt.asJson),
         "extension" -> Json.obj("dispatch" -> extDisp),
       )
-      val evalRes = evaluatePolicy(policyOpt, "steps/agentTrigger", evalPayload, clock = Some(clock), nowMs = Some(now))
-      decision = evalRes.decision
-      recordDispositionLocked(decision)
-      auditEntry = appendSessionAuditLocked(sessionId, "steps/agentTrigger", evalPayload, decision, clock)
-      val disposition = decision.hcursor.get[String]("disposition").getOrElse("deny")
+      var disposition = "allow"
+      var stopHook = ""
+      val hooks = A2AFramework.EgressPreSendHooks.iterator
+      while (hooks.hasNext && stopHook.isEmpty) {
+        val hook = hooks.next()
+        val hookClock = if (hook == A2AFramework.EgressPreSendHooks.head) clock else {
+          sequenceCounter += 1L
+          Json.obj("instance" -> instanceUuid.asJson, "lamport" -> sequenceCounter.asJson, "step" -> sequenceCounter.asJson)
+        }
+        val evalPayload = payload.hcursor.downField("request")
+          .withFocus(_.mapObject(_.add("requestId", s"$messageId:$hook".asJson))).top.getOrElse(payload)
+        val evalRes = evaluatePolicy(policyOpt, hook, evalPayload, clock = Some(hookClock), nowMs = Some(now))
+        decision = evalRes.decision
+        recordDispositionLocked(decision)
+        auditEntry = appendSessionAuditLocked(sessionId, hook, evalPayload, decision, hookClock)
+        disposition = decision.hcursor.get[String]("disposition").getOrElse("deny")
+        if (disposition == "modify") payload = evalRes.effectivePayload
+        else if (disposition == "deny" || disposition == "ask" || disposition == "defer") stopHook = hook
+      }
       if (disposition == "ask") {
         askId = s"ask-$seqNum"
         val askObj = Json.obj(
           "askId"        -> askId.asJson,
           "dispatchId"   -> dispatchId.asJson,
           "sessionId"    -> sessionId.asJson,
-          "hook"         -> "steps/agentTrigger".asJson,
+          "hook"         -> stopHook.asJson,
           "reason"       -> decision.hcursor.get[String]("reason").getOrElse("").asJson,
           "requestHash"  -> auditEntry.hcursor.downField("requestHash").focus.getOrElse(Json.Null),
           "policyDigest" -> decision.hcursor.downField("policyDigest").focus.getOrElse(Json.Null),
@@ -1234,7 +1259,7 @@ final class A2AService(
       if (disposition == "deny") {
         dispatchesFailed += 1
         onDispatchStatus(dispatchId, "failed")
-        return Json.obj("status" -> "failed".asJson, "dispatchId" -> dispatchId.asJson, "error" -> "policy_denied".asJson, "decision" -> decision, "audit" -> auditEntry)
+        return Json.obj("status" -> "failed".asJson, "dispatchId" -> dispatchId.asJson, "error" -> s"acs:deny:$stopHook:${decision.hcursor.get[String]("reason").getOrElse("")}".asJson, "decision" -> decision, "audit" -> auditEntry)
       }
     }
 

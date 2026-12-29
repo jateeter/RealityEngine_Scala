@@ -405,6 +405,80 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
       st.hcursor.downField("agbom").get[Boolean]("mcpWrapped").toOption shouldBe Some(true)
     }
 
+    // RealityEngine_CI#1229, A2A 7.3 (golden vector V-G7): the five pre-send
+    // hooks are decided in order; deny/ask/defer stop the dispatch at that hook
+    // and no later hook is decided; modify carries its redaction to later hooks.
+    "decide the five egress pre-send hooks in order (#1229)" in {
+      def rule(disp: String, hook: String, extra: (String, Json)*): Json = {
+        val short = hook.stripPrefix("steps/")
+        Json.obj(
+          "id"   -> s"$disp-$short".asJson,
+          "hook" -> hook.asJson,
+          "when" -> Json.obj("field" -> "extension.dispatch.skill".asJson, "op" -> "eq".asJson, "value" -> s"$disp@$short".asJson),
+          "then" -> Json.fromFields(Seq("disposition" -> disp.asJson, "reason" -> s"$disp-at-$short".asJson) ++ extra),
+        )
+      }
+      val hooks = A2AFramework.EgressPreSendHooks
+      val rules = hooks.map(h => rule("deny", h)) ++ List(
+        rule("ask", "steps/agentTrigger"),
+        rule("defer", "steps/turnStart", "deferMs" -> 5000.asJson),
+        rule("modify", "steps/userMessage", "redact" -> Json.arr("prompt.text".asJson)),
+        Json.obj(
+          "id"   -> "deny-redacted-prompt".asJson,
+          "hook" -> "steps/toolCallRequest".asJson,
+          "when" -> Json.obj("field" -> "prompt.text".asJson, "op" -> "eq".asJson, "value" -> "[REDACTED]".asJson),
+          "then" -> Json.obj("disposition" -> "deny".asJson, "reason" -> "saw-redacted-prompt".asJson),
+        ),
+      )
+      val policy = Json.obj(
+        "policyVersion" -> "re-a2a-policy-v0.1".asJson,
+        "default"       -> Json.obj("disposition" -> "allow".asJson, "reason" -> "default-allow".asJson),
+        "rules"         -> Json.fromValues(rules),
+      )
+      policyDigest(policy) shouldBe "f9e51d27c0d3859f2049a94da3c1d4bdbbb7f0ea4aee2f96ba42e00f73146bb6"
+      val svc = new A2AService("inst-scala-1229", 5700, Map.empty)
+      svc.setPolicy(policy)
+      def allows: Long = svc.statusJson().hcursor.downField("telemetry").get[Long]("decisionsAllow").getOrElse(-1L)
+      var n = 0
+      def dispatch(skill: String): Json = {
+        n += 1
+        svc.dispatchA2a(
+          Json.obj("dispatchId" -> s"disp-1229-$n".asJson, "targetUrl" -> "https://agent.localhost/a2a".asJson,
+            "agentId" -> "agent-1".asJson, "skill" -> skill.asJson),
+          transportOpt = Some { (_, _, rpc) =>
+            Json.obj("jsonrpc" -> "2.0".asJson, "id" -> rpc.hcursor.downField("id").focus.getOrElse(Json.Null),
+              "result" -> Json.obj("task" -> Json.obj("id" -> "t".asJson, "status" -> Json.obj("state" -> "TASK_STATE_COMPLETED".asJson))))
+          },
+        )
+      }
+      def str(j: Json, k: String): Option[String] = j.hcursor.get[String](k).toOption
+
+      var before = allows
+      str(dispatch("respond"), "status") shouldBe Some("delivered")
+      (allows - before) shouldBe 5L
+      hooks.zipWithIndex.foreach { case (h, i) =>
+        val short = h.stripPrefix("steps/")
+        before = allows
+        val out = dispatch(s"deny@$short")
+        str(out, "status") shouldBe Some("failed")
+        str(out, "error") shouldBe Some(s"acs:deny:$h:deny-at-$short")
+        (allows - before) shouldBe i.toLong
+      }
+      before = allows
+      val asked = dispatch("ask@agentTrigger")
+      str(asked, "status") shouldBe Some("parked")
+      val askId = str(asked, "askId").get
+      val pending = svc.listAsks(Some("pending")).hcursor.downField("asks").focus.flatMap(_.asArray).getOrElse(Vector.empty)
+      pending.find(a => str(a, "askId").contains(askId)).flatMap(str(_, "hook")) shouldBe Some("steps/agentTrigger")
+      (allows - before) shouldBe 1L
+      before = allows
+      val deferred = dispatch("defer@turnStart")
+      str(deferred, "status") shouldBe Some("parked")
+      deferred.hcursor.downField("decision").get[String]("hook").toOption shouldBe Some("steps/turnStart")
+      (allows - before) shouldBe 3L
+      str(dispatch("modify@userMessage"), "error") shouldBe Some("acs:deny:steps/toolCallRequest:saw-redacted-prompt")
+    }
+
     // RealityEngine_CI#1226 (owner ruling 2026-12-29): the default policy is
     // A2A_FRAMEWORK_SPEC 7.2's document (golden vector V-G6), and both status
     // routes have exactly SURFACE_SPEC's shapes.
