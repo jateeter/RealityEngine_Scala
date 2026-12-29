@@ -455,7 +455,7 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
 
       var before = allows
       str(dispatch("respond"), "status") shouldBe Some("delivered")
-      (allows - before) shouldBe 5L
+      (allows - before) shouldBe 6L
       hooks.zipWithIndex.foreach { case (h, i) =>
         val short = h.stripPrefix("steps/")
         before = allows
@@ -477,6 +477,49 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
       deferred.hcursor.downField("decision").get[String]("hook").toOption shouldBe Some("steps/turnStart")
       (allows - before) shouldBe 3L
       str(dispatch("modify@userMessage"), "error") shouldBe Some("acs:deny:steps/toolCallRequest:saw-redacted-prompt")
+      // 7.4: the message, the reply mapping, toolCallResult and the result object.
+      Seq(
+        ("TASK_STATE_COMPLETED", "delivered", None),
+        ("TASK_STATE_INPUT_REQUIRED", "parked", None),
+        ("TASK_STATE_CANCELED", "failed", Some("a2a:canceled")),
+        ("TASK_STATE_REJECTED", "failed", Some("a2a:rejected")),
+        ("TASK_STATE_WORKING", "failed", Some("a2a:failed:TASK_STATE_WORKING")),
+      ).foreach { case (state, status, error) =>
+        var sent = Json.Null
+        val out = svc.dispatchA2a(
+          Json.obj("dispatchId" -> s"disp-1229-$state".asJson, "targetUrl" -> "https://agent.localhost/a2a".asJson),
+          transportOpt = Some { (_, _, rpc) =>
+            sent = rpc
+            Json.obj("jsonrpc" -> "2.0".asJson, "id" -> rpc.hcursor.downField("id").focus.getOrElse(Json.Null),
+              "result" -> Json.obj("task" -> Json.obj("id" -> s"t-$state".asJson, "status" -> Json.obj("state" -> state.asJson))))
+          },
+        )
+        str(out, "status") shouldBe Some(status)
+        str(out, "error") shouldBe error
+        str(out, "taskId") shouldBe Some(s"t-$state")
+        out.hcursor.downField("providerReceipt").get[String]("externalRunId").toOption shouldBe Some(s"t-$state")
+        out.hcursor.downField("providerReceipt").downField("chainHash").focus shouldBe out.hcursor.downField("chainHash").focus
+        str(sent, "method") shouldBe Some("SendMessage")
+        val m = sent.hcursor.downField("params").downField("message")
+        m.get[String]("role").toOption shouldBe Some("ROLE_USER")
+        m.downField("parts").downArray.get[String]("text").toOption shouldBe Some("Execute RealityEngine step")
+      }
+      str(svc.dispatchA2a(Json.obj("targetUrl" -> "https://agent.localhost/a2a".asJson)), "error") shouldBe Some("dispatchId is required")
+      str(svc.dispatchA2a(Json.obj("dispatchId" -> "d-x".asJson, "agentId" -> "nobody".asJson)), "error") shouldBe Some("agent_directory_unresolved")
+      A2AFramework.tlsRefusal("http://a.invalid", reTlsOn = true, laneOk = true) shouldBe // insecure-transport: negative-test
+        Some("tls_profile_violation: RE_TLS=on refuses plaintext target URL")
+      A2AFramework.tlsRefusal("https://a.invalid", reTlsOn = true, laneOk = false) shouldBe
+        Some("tls_profile_violation: RE_TLS=on requires RE_TLS_CA, RE_TLS_CERT, and RE_TLS_KEY")
+      svc.setPolicy(mustParse("""{"policyVersion":"re-a2a-policy-v0.1","default":{"disposition":"allow","reason":"default-allow"},"rules":[{"id":"deny-result","hook":"steps/toolCallResult","when":{"field":"ledgerStatus","op":"eq","value":"delivered"},"then":{"disposition":"deny","reason":"no-results"}}]}"""))
+      val denied = svc.dispatchA2a(
+        Json.obj("dispatchId" -> "d-deny-result".asJson, "targetUrl" -> "https://agent.localhost/a2a".asJson),
+        transportOpt = Some { (_, _, rpc) =>
+          Json.obj("jsonrpc" -> "2.0".asJson, "id" -> rpc.hcursor.downField("id").focus.getOrElse(Json.Null),
+            "result" -> Json.obj("task" -> Json.obj("id" -> "t".asJson, "status" -> Json.obj("state" -> "TASK_STATE_COMPLETED".asJson))))
+        },
+      )
+      str(denied, "status") shouldBe Some("failed")
+      str(denied, "error") shouldBe Some("acs:deny:steps/toolCallResult")
     }
 
     // RealityEngine_CI#1226 (owner ruling 2026-12-29): the default policy is
