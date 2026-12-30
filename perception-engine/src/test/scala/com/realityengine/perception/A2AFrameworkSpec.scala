@@ -582,5 +582,70 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
         keys(body.hcursor.downField("openai").focus.get) shouldBe "baseUrl,completionSourceMappingId,dispatchEndpoint,hasApiKey,model,statusEndpoint"
       }
     }
+
+    "reject every AAUTH-17 V-X2 credential leak case and allow clean extensions (#299)" in {
+      val svc = new A2AService("inst-scala-vx2", 5700, Map.empty)
+      val headers = Map("a2a-version" -> "1.0", "a2a-extensions" -> ExtensionUri)
+      val cases: Seq[(String, Json)] = Seq(
+        "token in capabilityScope" -> Json.obj("frame" -> Json.obj("capabilityScope" -> Json.obj("token" -> "secret-bearer-leak".asJson))),
+        "bearerToken" -> Json.obj("bearerToken" -> "secret-bearer-leak".asJson),
+        "accessToken" -> Json.obj("frame" -> Json.obj("accessToken" -> "opaque-access-leak".asJson)),
+        "signature-key" -> Json.obj("frame" -> Json.obj("signature-key" -> "sig=jwt; jwt=\"eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln\"".asJson)),
+        "aauthAccess" -> Json.obj("frame" -> Json.obj("capabilityScope" -> Json.obj("aauthAccess" -> "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln".asJson))),
+        "signature-input" -> Json.obj("dispatch" -> Json.obj("signature-input" -> "sig=(\"@method\")".asJson)),
+        "private_key" -> Json.obj("dispatch" -> Json.obj("private_key" -> "raw-key".asJson)),
+        "private JWK kty+d" -> Json.obj("dispatch" -> Json.obj("jwk" -> Json.obj("kty" -> "OKP".asJson, "crv" -> "Ed25519".asJson, "x" -> "pub".asJson, "d" -> "priv".asJson))),
+        "Authorization header" -> Json.obj("headers" -> Json.obj("Authorization" -> "Bearer leaked-header".asJson)),
+        "compact JWT string" -> Json.obj("dispatch" -> Json.obj("note" -> "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln".asJson)),
+        "Bearer string" -> Json.obj("dispatch" -> Json.obj("note" -> "Bearer leaked-value".asJson)),
+        "sig=jwt; string" -> Json.obj("dispatch" -> Json.obj("note" -> "sig=jwt; jwt=\"abc\"".asJson)),
+      )
+      for ((label, ext) <- cases) {
+        val rpc = Json.obj(
+          "jsonrpc" -> "2.0".asJson,
+          "id" -> "rpc-vx2".asJson,
+          "method" -> "message/send".asJson,
+          "params" -> Json.obj(
+            "message" -> Json.obj(
+              "messageId" -> "m-vx2".asJson,
+              "contextId" -> "s-vx2".asJson,
+              "metadata" -> Json.obj(ExtensionUri -> ext),
+            ),
+          ),
+        )
+        val (st, body) = svc.handleRpc(headers, rpc)
+        withClue(s"V-X2 case '$label': ") {
+          st shouldBe 400
+          body.hcursor.downField("error").get[String]("message").toOption shouldBe Some("token_in_extension_forbidden")
+        }
+      }
+
+      val cleanRpc = Json.obj(
+        "jsonrpc" -> "2.0".asJson,
+        "id" -> "rpc-vx2-clean".asJson,
+        "method" -> "message/send".asJson,
+        "params" -> Json.obj(
+          "message" -> Json.obj(
+            "messageId" -> "m-vx2-clean".asJson,
+            "contextId" -> "s-vx2-clean".asJson,
+            "metadata" -> Json.obj(
+              ExtensionUri -> Json.obj(
+                "profile" -> Json.arr("dispatch".asJson, "frame".asJson),
+                "dispatch" -> Json.obj("dispatchId" -> "d-clean".asJson, "jwk" -> Json.obj("kty" -> "OKP".asJson, "crv" -> "Ed25519".asJson, "x" -> "pub".asJson)),
+                "frame" -> Json.obj(
+                  "assetId" -> "asset-1".asJson,
+                  "continuation" -> Json.obj("continuationId" -> "k-1".asJson),
+                  "generation" -> 1.asJson,
+                  "echo" -> Json.obj("tag" -> "e1".asJson),
+                  "capabilityScope" -> Json.obj("frameId" -> "asset-1".asJson, "scopes" -> Json.arr("pod:read".asJson)),
+                ),
+              ),
+            ),
+          ),
+        ),
+      )
+      val (cleanSt, _) = svc.handleRpc(headers, cleanRpc)
+      cleanSt shouldBe 200
+    }
   }
 }
