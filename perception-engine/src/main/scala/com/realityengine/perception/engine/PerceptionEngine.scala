@@ -188,9 +188,27 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
     case other                    => other
   }
 
+  private def isForeignSource(src: SourceConfig): Boolean = src match {
+    case s: SensorSourceConfig => s.foreignOrigin
+    case _                     => false
+  }
+
+  private def originInstanceOf(src: SourceConfig): String = src match {
+    case s: SensorSourceConfig => s.originInstance.getOrElse("")
+    case _                     => ""
+  }
+
   def addSource(config: SourceConfig): SourceConfig = addSource(config, Json.Null)
   def addSource(config: SourceConfig, causedBy: Json): SourceConfig = synchronized {
     val id  = if (config.id.nonEmpty) config.id else mintSourceId()
+    sources.get(id).foreach { existing =>
+      if (isForeignSource(existing) != isForeignSource(config) ||
+          originInstanceOf(existing) != originInstanceOf(config)) {
+        throw new IllegalArgumentException(
+          "source_ownership_conflict: foreign-origin and locally owned sources cannot merge or overwrite"
+        )
+      }
+    }
     causedByOf = causedByOf + (id -> causedBy)
     val src = deriveRegistrationActivity(applyId(config, id))
     ensureCapacity(src.region.offset + src.region.length)
@@ -198,6 +216,83 @@ class PerceptionEngine(initialDimension: Int = sys.env.getOrElse("VECTOR_DIMENSI
     store(id, withCached)
     initRuntimeState(id, withCached)
     withCached
+  }
+
+  /** Register a sensor Source from a committed A2A message/send payload,
+    * isolating foreign-origin Sources under foreign:<originUuid>:<baseId> (AAUTH-16).
+    */
+  def registerA2AIngressSource(
+    values: Json,
+    ext: Json,
+    originInstance: Option[String] = None,
+    foreignOrigin: Boolean = false,
+  ): Option[SourceConfig] = {
+    val obj = values.asObject.getOrElse(return None)
+    val nums = Vector.newBuilder[Double]
+    for (k <- obj.keys.toVector.sorted) {
+      obj(k).foreach { v =>
+        v.asNumber.map(_.toDouble) match {
+          case Some(d) if !d.isNaN && !d.isInfinite => nums += d
+          case _ =>
+            v.asArray.foreach(_.foreach(_.asNumber.map(_.toDouble).foreach { d =>
+              if (!d.isNaN && !d.isInfinite) nums += d
+            }))
+        }
+      }
+    }
+    val vec = nums.result()
+    if (vec.isEmpty) return None
+
+    val extDisp = ext.hcursor.downField("dispatch").focus.getOrElse(Json.obj())
+    val extFrame = ext.hcursor.downField("frame").focus.getOrElse(Json.obj())
+    val baseId = extDisp.hcursor.get[String]("sensorId").toOption.filter(_.nonEmpty)
+      .orElse(extFrame.hcursor.get[String]("assetId").toOption.filter(_.nonEmpty))
+      .orElse(extDisp.hcursor.get[String]("dispatchId").toOption.filter(_.nonEmpty))
+      .getOrElse("a2a-ingress")
+
+    val regOpt = extDisp.hcursor.downField("region").focus.filter(_.isObject)
+      .orElse(extFrame.hcursor.downField("region").focus.filter(_.isObject))
+    val region = regOpt.flatMap { r =>
+      val off = r.hcursor.get[Int]("offset").getOrElse(0)
+      val len = r.hcursor.get[Int]("length").getOrElse(0)
+      if (off >= 0 && len > 0) Some(Region(off, len)) else None
+    }.getOrElse(Region(0, vec.length))
+    val ttlMs = extDisp.hcursor.get[Long]("ttlMs").toOption.filter(_ > 0L).getOrElse(30000L)
+    val now = System.currentTimeMillis()
+
+    val src = if (foreignOrigin && originInstance.exists(_.nonEmpty)) {
+      val low = originInstance.get.trim.toLowerCase
+      val uuid = if (low.startsWith("urn:uuid:")) low.stripPrefix("urn:uuid:") else low
+      val scoped = s"foreign:$uuid:$baseId"
+      SensorSourceConfig(
+        id = scoped,
+        name = scoped,
+        region = region,
+        active = true,
+        sensorId = scoped,
+        lastValue = vec,
+        lastUpdated = Some(now),
+        ttlMs = ttlMs,
+        origin = Some(s"a2a.foreign.$uuid"),
+        originInstance = Some(s"urn:uuid:$uuid"),
+        foreignOrigin = true,
+      )
+    } else {
+      SensorSourceConfig(
+        id = baseId,
+        name = s"a2a:$baseId",
+        region = region,
+        active = true,
+        sensorId = baseId,
+        lastValue = vec,
+        lastUpdated = Some(now),
+        ttlMs = ttlMs,
+        origin = Some("a2a"),
+        originInstance = None,
+        foreignOrigin = false,
+      )
+    }
+    Some(addSource(src))
   }
 
   /** Declare a source as part of an integration registering — the membership

@@ -1797,7 +1797,15 @@ class PerceptionRoutes(
         extractRequest { req =>
           entity(as[Json]) { body =>
             val hdrs = req.headers.map(h => h.lowercaseName -> h.value).toMap
-            val (st, resBody) = a2aService.handleRpc(hdrs, body, updateDispatchStatus)
+            val (st, resBody) = a2aService.handleRpc(
+              hdrs,
+              body,
+              updateDispatchStatus,
+              (_, _) => (),
+              (vals, ext, origin) => {
+                engine.registerA2AIngressSource(vals, ext, origin.originInstance, origin.foreignOrigin)
+              },
+            )
             completeA2a(st, resBody)
           }
         }

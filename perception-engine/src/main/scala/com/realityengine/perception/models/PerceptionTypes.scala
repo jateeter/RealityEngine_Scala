@@ -111,8 +111,13 @@ case class SensorSourceConfig(
   lastUpdated: Option[Long],
   ttlMs: Long,
   // Provenance — which integration feeds this source ("mqtt", "openclaw",
-  // "ollama", "healthkit", "localai", ...). None for manually created sources.
+  // "ollama", "healthkit", "localai", "a2a", "a2a.foreign.<uuid>", ...).
+  // None for manually created sources.
   origin: Option[String] = None,
+  // Cross-instance AAuth attribution (AAUTH-16): verified foreign instance URN
+  // and isolation marker. Omitted from JSON when unset / local.
+  originInstance: Option[String] = None,
+  foreignOrigin: Boolean = false,
 ) extends SourceConfig {
   def withActive(a: Boolean): SourceConfig = copy(active = a)
 }

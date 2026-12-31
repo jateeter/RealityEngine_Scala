@@ -671,6 +671,14 @@ object A2AFramework {
 }
 
 /** Thread-safe in-process K2 A2A service for the Scala PE. */
+final case class OriginAttribution(
+  foreignOrigin: Boolean = false,
+  originInstance: Option[String] = None,
+  originUuid: Option[String] = None,
+  agentSub: Option[String] = None,
+  error: Option[String] = None,
+)
+
 final class A2AService(
   val instanceUuid: String,
   val listenPort: Int = 5000,
@@ -697,6 +705,8 @@ final class A2AService(
   private val askOrder = mutable.ArrayBuffer.empty[String]
   private val tasks = mutable.Map.empty[String, Json]
   private val taskOrder = mutable.ArrayBuffer.empty[String]
+  private val inboundFrames = mutable.Map.empty[String, Json]
+  private val inboundFrameOrder = mutable.ArrayBuffer.empty[String]
   private var sequenceCounter: Long = 0L
   private var dispatchesTotal: Long = 0L
   private var dispatchesDelivered: Long = 0L
@@ -1491,11 +1501,59 @@ final class A2AService(
     }
   }
 
+  private def isUuid36(u: String): Boolean = {
+    if (u.length != 36) return false
+    var i = 0
+    while (i < 36) {
+      val c = u.charAt(i)
+      if (i == 8 || i == 13 || i == 18 || i == 23) {
+        if (c != '-') return false
+      } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+        return false
+      }
+      i += 1
+    }
+    true
+  }
+
+  def resolveOriginAttribution(headersLower: Map[String, String]): OriginAttribution = {
+    val verified = headersLower.get("x-aauth-verified").exists(_.trim.equalsIgnoreCase("true"))
+    if (!verified) return OriginAttribution()
+    val agentSub = headersLower.get("x-aauth-agent-sub").map(_.trim).filter(_.nonEmpty)
+    val rawOpt = headersLower.get("x-aauth-origin-instance").map(_.trim).filter(_.nonEmpty)
+    if (rawOpt.isEmpty) return OriginAttribution(agentSub = agentSub)
+    val low = rawOpt.get.toLowerCase
+    val prefix = "urn:uuid:"
+    if (!low.startsWith(prefix) || low.length != prefix.length + 36) {
+      return OriginAttribution(agentSub = agentSub, error = Some("invalid_origin_instance"))
+    }
+    val uuid = low.substring(prefix.length)
+    if (!isUuid36(uuid)) {
+      return OriginAttribution(agentSub = agentSub, error = Some("invalid_origin_instance"))
+    }
+    val ownRaw = instanceUuid.trim.toLowerCase
+    val ownUuid = if (ownRaw.startsWith(prefix)) ownRaw.substring(prefix.length) else ownRaw
+    if (uuid == ownUuid) {
+      return OriginAttribution(agentSub = agentSub)
+    }
+    OriginAttribution(
+      foreignOrigin = true,
+      originInstance = Some(prefix + uuid),
+      originUuid = Some(uuid),
+      agentSub = agentSub,
+    )
+  }
+
+  def inboundFramesJson(): Json = lock.synchronized {
+    Json.obj(inboundFrames.toSeq: _*)
+  }
+
   def handleRpc(
     headersLower: Map[String, String],
     body: Json,
     onDispatchStatus: (String, String) => Unit = (_, _) => (),
     onCommitIngress: (Json, Json) => Unit = (_, _) => (),
+    onAttributedCommit: (Json, Json, OriginAttribution) => Unit = (_, _, _) => (),
   ): (Int, Json) = {
     if (!body.isObject) {
       return (400, jsonRpcError(Json.Null, -32600, "Invalid JSON-RPC request object"))
@@ -1573,16 +1631,30 @@ final class A2AService(
       return (400, jsonRpcError(rpcId, -32602, frameErr))
     }
 
+    val originAttr = resolveOriginAttribution(headersLower)
+    originAttr.error.foreach { err =>
+      return (400, jsonRpcError(rpcId, -32602, err))
+    }
+
     val extCtx = ext.hcursor.downField("context").focus.getOrElse(Json.obj())
     val extDisp = ext.hcursor.downField("dispatch").focus.getOrElse(Json.obj())
     val sessionId = msg.hcursor.get[String]("contextId").toOption.filter(_.nonEmpty)
       .orElse(extCtx.hcursor.get[String]("contextId").toOption.filter(_.nonEmpty))
       .getOrElse("default")
+    val auditSessionId =
+      if (originAttr.foreignOrigin) s"foreign:${originAttr.originInstance.get}:$sessionId"
+      else sessionId
     val dispatchId = extDisp.hcursor.get[String]("dispatchId").getOrElse("")
     val msgId = msg.hcursor.get[String]("messageId").getOrElse("")
-    val preparer = extDisp.hcursor.get[String]("preparer").toOption.filter(_.nonEmpty)
-      .orElse(extDisp.hcursor.get[String]("instanceUuid").toOption.filter(_.nonEmpty))
-      .getOrElse(instanceUuid)
+    val rawPreparer = extDisp.hcursor.get[String]("preparer").toOption.filter(_.nonEmpty)
+    val preparer =
+      if (originAttr.foreignOrigin) {
+        rawPreparer.filter(_ != instanceUuid).getOrElse(originAttr.originInstance.get)
+      } else {
+        rawPreparer
+          .orElse(extDisp.hcursor.get[String]("instanceUuid").toOption.filter(_.nonEmpty))
+          .getOrElse(instanceUuid)
+      }
     val hook = ext.hcursor.get[String]("hook").toOption.filter(_.nonEmpty).getOrElse("steps/userMessage")
 
     var decision = Json.Null
@@ -1603,6 +1675,15 @@ final class A2AService(
       val reqId = if (msgId.nonEmpty) msgId else s"req-$seq"
       val now = System.currentTimeMillis()
       val clock = Json.obj("instance" -> instanceUuid.asJson, "lamport" -> seq.asJson, "step" -> seq.asJson)
+      val baseCaller = params.hcursor.downField("caller").focus.filter(_.isObject).getOrElse(Json.obj("service" -> "a2a-caller".asJson))
+      val callerJson = if (originAttr.foreignOrigin) {
+        var cObj = baseCaller.deepMerge(Json.obj(
+          "originInstance" -> originAttr.originInstance.get.asJson,
+          "foreignOrigin"  -> true.asJson,
+        ))
+        originAttr.agentSub.foreach { sub => cObj = cObj.deepMerge(Json.obj("agentSub" -> sub.asJson)) }
+        cObj
+      } else baseCaller
       val evalPayload = Json.obj(
         "request" -> Json.obj(
           "requestId"   -> reqId.asJson,
@@ -1610,7 +1691,7 @@ final class A2AService(
           "nonce"       -> msg.hcursor.get[String]("nonce").getOrElse("").asJson,
           "timestampMs" -> msg.hcursor.get[Long]("timestampMs").getOrElse(now).asJson,
         ),
-        "caller"    -> params.hcursor.downField("caller").focus.filter(_.isObject).getOrElse(Json.obj("service" -> "a2a-caller".asJson)),
+        "caller"    -> callerJson,
         "extension" -> ext,
         "message"   -> msg,
       )
@@ -1622,7 +1703,7 @@ final class A2AService(
       )
       decision = evalRes.decision
       recordDispositionLocked(decision)
-      auditEntry = appendSessionAuditLocked(sessionId, hook, evalPayload, decision, clock)
+      auditEntry = appendSessionAuditLocked(auditSessionId, hook, evalPayload, decision, clock)
       disposition = decision.hcursor.get[String]("disposition").getOrElse("deny")
 
       if (disposition != "deny" && disposition != "ask") {
@@ -1636,13 +1717,14 @@ final class A2AService(
               "sessionId"   -> sessionId.asJson,
               "timestampMs" -> now.asJson,
             ),
+            "caller"    -> callerJson,
             "extension" -> ext,
             "values"    -> commitVals,
           )
           val commitRes = evaluatePolicy(policyOpt, "steps/memoryStore", commitPayload, clock = Some(commitClock), nowMs = Some(now))
           commitDecision = commitRes.decision
           recordDispositionLocked(commitDecision)
-          commitAudit = appendSessionAuditLocked(sessionId, "steps/memoryStore", commitPayload, commitDecision, commitClock)
+          commitAudit = appendSessionAuditLocked(auditSessionId, "steps/memoryStore", commitPayload, commitDecision, commitClock)
           if (commitDecision.hcursor.get[String]("disposition").contains("allow")) {
             ingressCommitted += 1
             commitsAllowed += 1
@@ -1653,6 +1735,10 @@ final class A2AService(
           }
         }
       }
+
+      val foreignFields = if (originAttr.foreignOrigin) {
+        Json.obj("originInstance" -> originAttr.originInstance.get.asJson, "foreignOrigin" -> true.asJson)
+      } else Json.obj()
 
       if (disposition == "ask") {
         askId = s"ask-$seq"
@@ -1666,7 +1752,7 @@ final class A2AService(
           "policyDigest" -> decision.hcursor.downField("policyDigest").focus.getOrElse(Json.Null),
           "preparer"     -> preparer.asJson,
           "status"       -> "pending".asJson,
-        )
+        ).deepMerge(foreignFields)
         asks(askId) = askObj
         askOrder += askId
         while (askOrder.size > 256) {
@@ -1693,25 +1779,59 @@ final class A2AService(
             "metadata" -> Json.obj(ExtensionUri -> ext),
           )
         ),
-      )
+      ).deepMerge(foreignFields)
       tasks(taskId) = taskObj
       taskOrder += taskId
       while (taskOrder.size > 256) {
         tasks.remove(taskOrder.remove(0))
+      }
+
+      if (disposition != "deny") {
+        ext.hcursor.downField("frame").focus.filter(_.isObject).foreach { frameObj =>
+          val assetId = frameObj.hcursor.get[String]("assetId").getOrElse("")
+          val contId = frameObj.hcursor.downField("continuation").get[String]("continuationId").getOrElse("")
+          val frameKey =
+            if (originAttr.foreignOrigin) s"foreign:${originAttr.originInstance.get}:$assetId:$contId"
+            else s"local:$assetId:$contId"
+          val ownerInst = if (originAttr.foreignOrigin) originAttr.originInstance.get else instanceUuid
+          val baseRec = Json.obj(
+            "ownerInstance" -> ownerInst.asJson,
+            "foreignOrigin" -> originAttr.foreignOrigin.asJson,
+            "taskId"        -> taskId.asJson,
+            "dispatchId"    -> effDispatchId.asJson,
+            "sessionId"     -> sessionId.asJson,
+            "frame"         -> frameObj,
+          )
+          val rec = originAttr.originInstance match {
+            case Some(oi) if originAttr.foreignOrigin => baseRec.deepMerge(Json.obj("originInstance" -> oi.asJson))
+            case _                                    => baseRec
+          }
+          if (!inboundFrames.contains(frameKey)) inboundFrameOrder += frameKey
+          inboundFrames(frameKey) = rec
+          while (inboundFrameOrder.size > 256) {
+            inboundFrames.remove(inboundFrameOrder.remove(0))
+          }
+        }
       }
     }
 
     if (commitDenied) {
       return (403, jsonRpcError(rpcId, -32001, "Commit denied by steps/memoryStore", Some(Json.obj("decision" -> commitDecision, "audit" -> commitAudit))))
     }
-    commitValuesOpt.foreach(vals => onCommitIngress(vals, ext))
+    commitValuesOpt.foreach { vals =>
+      onCommitIngress(vals, ext)
+      onAttributedCommit(vals, ext, originAttr)
+    }
     if (disposition == "deny") {
       return (403, jsonRpcError(rpcId, -32001, "Policy denied request", Some(Json.obj("decision" -> decision, "audit" -> auditEntry))))
     }
+    val foreignResultFields = if (originAttr.foreignOrigin) {
+      Json.obj("originInstance" -> originAttr.originInstance.get.asJson, "foreignOrigin" -> true.asJson)
+    } else Json.obj()
     if (disposition == "ask") {
       if (dispatchId.nonEmpty) onDispatchStatus(dispatchId, "parked")
-      return (200, jsonRpcOk(rpcId, Json.obj("task" -> taskObj, "askId" -> askId.asJson, "decision" -> decision, "audit" -> auditEntry)))
+      return (200, jsonRpcOk(rpcId, Json.obj("task" -> taskObj, "askId" -> askId.asJson, "decision" -> decision, "audit" -> auditEntry).deepMerge(foreignResultFields)))
     }
-    (200, jsonRpcOk(rpcId, Json.obj("task" -> taskObj, "decision" -> decision, "audit" -> auditEntry)))
+    (200, jsonRpcOk(rpcId, Json.obj("task" -> taskObj, "decision" -> decision, "audit" -> auditEntry).deepMerge(foreignResultFields)))
   }
 }
