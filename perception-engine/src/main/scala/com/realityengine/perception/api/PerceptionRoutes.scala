@@ -661,6 +661,31 @@ class PerceptionRoutes(
   private def ingestCompletion(body: Json): Json =
     resolveCompletion(body).fold(err => Json.obj("error" -> err.asJson), ingestResolved(body, _))
 
+  /** Commit a resolved completion with its clock and causedBy (RealityEngine_CI#600):
+    * the dispatch's clock when its record is still in the ledger, else the
+    * sender's well-formed echo, else null. Answers the ingest record and the
+    * completion envelope C++ and LSP return, the clock and causedBy in it.
+    * The completions route and the in-PE Ollama and OpenAI commits share it,
+    * so neither of the latter commits without a clock again (#916).
+    */
+  private def commitWithClock(body: Json, target: CompletionResolution.Target): (Json, Json) = {
+    val own             = PerceptionRoutes.dispatchClockFor(body, dispatchLedger.get())
+    val causedBy        = com.realityengine.perception.clock.ParticipantClock.causedBy(own, body.hcursor.downField("causedBy").focus)
+    val completionClock = com.realityengine.perception.clock.ParticipantClock.event()
+    val record          = ingestResolved(body, target, Some(completionClock -> causedBy))
+    val source = engine.getSource(target.sensorId)
+      .map(s => engine.reported(s).asJson).getOrElse(Json.Null)
+    val reply = CompletionResolution.envelope(body, target, source, System.currentTimeMillis())
+      .hcursor.downField("completion")
+      .withFocus(_.mapObject(_.add("clock", completionClock).add("causedBy", causedBy)))
+      .top.getOrElse(Json.Null)
+    (record, reply)
+  }
+
+  /** An in-PE provider commit: the record and envelope, or the resolution's error. */
+  private def commitInPe(body: Json): (Json, Json) =
+    resolveCompletion(body).fold(err => (Json.obj("error" -> err.asJson), Json.Null), commitWithClock(body, _))
+
   private def ingestResolved(body: Json, t: CompletionResolution.Target,
                              clocks: Option[(Json, Json)] = None): Json = {
     val CompletionResolution.Target(smId, provider, _, sensorId, name, region, values, ttl) = t
@@ -866,6 +891,16 @@ class PerceptionRoutes(
       .orElse(doc.hcursor.downField("completion").downField("values").as[Vector[Double]])
       .left.map(_ => "provider response did not include completion values")
       .flatMap(finiteValues)
+
+  /** The values an in-PE commit writes: the caller's, when the body carries an
+    * array, as C++, Rust and Go take them; else the reply's content read
+    * through the mapping (RealityEngine_CI#916).
+    */
+  private def committedValues(body: Json, content: Json, mapping: Option[Json]): Either[String, Json] =
+    body.hcursor.downField("values").focus.filter(_.isArray) match {
+      case Some(values) => Right(values)
+      case None         => completionValuesFromContent(content, mapping).map(_.asJson)
+    }
 
   private def completionValuesFromContent(doc: Json, mapping: Option[Json]): Either[String, Vector[Double]] =
     mapping match {
@@ -1830,22 +1865,8 @@ class PerceptionRoutes(
             // The record ingestResolved returns is what the Ollama and OpenAI
             // dispatch routes embed; this route answers with the completion
             // envelope C++ and LSP return (RealityEngine_Scala#162).
-            // The completion's clock and causedBy (RealityEngine_CI#600): the
-            // dispatch's clock when its record is still in the ledger, else
-            // the sender's well-formed echo, else null.
-            val own = body.hcursor.get[String]("dispatchId").toOption.flatMap { id =>
-              dispatchLedger.get().find(_.hcursor.get[String]("id").toOption.contains(id))
-                .flatMap(_.hcursor.downField("clock").focus)
-            }
-            val causedBy        = com.realityengine.perception.clock.ParticipantClock.causedBy(own, body.hcursor.downField("causedBy").focus)
-            val completionClock = com.realityengine.perception.clock.ParticipantClock.event()
-            ingestResolved(body, target, Some(completionClock -> causedBy))
-            val source = engine.getSource(target.sensorId)
-              .map(s => engine.reported(s).asJson).getOrElse(Json.Null)
-            val reply = CompletionResolution.envelope(body, target, source, System.currentTimeMillis())
-              .hcursor.downField("completion")
-              .withFocus(_.mapObject(_.add("clock", completionClock).add("causedBy", causedBy)))
-              .top.getOrElse(Json.Null)
+            // The completion's clock and causedBy (RealityEngine_CI#600).
+            val (_, reply) = commitWithClock(body, target)
             onComplete(saveAndBroadcast()) { _ =>
               complete(reply)
             }
@@ -1907,20 +1928,18 @@ class PerceptionRoutes(
             val parsed  = resp.body.toOption.flatMap(b => io.circe.parser.parse(b).toOption).getOrElse(Json.Null)
             val content = parsed.hcursor.downField("message").get[String]("content").getOrElse("")
             val cJson   = io.circe.parser.parse(content).toOption.getOrElse(Json.Null)
-            completionValuesFromContent(cJson, mapping) match {
+            committedValues(body, cJson, mapping) match {
               case Right(values) =>
-                val record = ingestCompletion(Json.obj(
-                  "provider" -> "ollama".asJson,
-                  "agent" -> agentId.asJson,
-                  "sourceMappingId" -> sourceMappingId.asJson,
-                  "values" -> values.asJson,
-                  "metadata" -> Json.obj("model" -> model.asJson, "content" -> content.asJson),
-                ))
+                val (record, completion) = commitInPe(PerceptionRoutes.inPeCommitBody(
+                  "ollama", agentId, sourceMappingId, values,
+                  Json.obj("model" -> model.asJson, "content" -> content.asJson),
+                  PerceptionRoutes.dispatchRecordFor(body, dispatchLedger.get())))
                 complete(Json.obj(
                   "success" -> true.asJson,
                   "provider" -> "ollama".asJson,
                   "content" -> content.asJson,
                   "record" -> record,
+                  "completion" -> completion,
                   "receipt" -> receipt("ollama", "sent", model, parsed.hcursor.get[String]("created_at").toOption),
                 ))
               case Left(error) =>
@@ -2019,20 +2038,18 @@ class PerceptionRoutes(
                       case Right(_) =>
                         val outputText = openAiOutputText(parsed)
                         val cJson = io.circe.parser.parse(outputText).toOption.getOrElse(Json.Null)
-                        completionValuesFromContent(cJson, mapping) match {
+                        committedValues(body, cJson, mapping) match {
                           case Right(values) =>
-                            val record = ingestCompletion(Json.obj(
-                              "provider" -> "openai".asJson,
-                              "agent" -> agentId.asJson,
-                              "sourceMappingId" -> sourceMappingId.asJson,
-                              "values" -> values.asJson,
-                              "metadata" -> Json.obj("model" -> model.asJson, "responseId" -> parsed.hcursor.get[String]("id").toOption.asJson),
-                            ))
+                            val (record, completion) = commitInPe(PerceptionRoutes.inPeCommitBody(
+                              "openai", agentId, sourceMappingId, values,
+                              Json.obj("model" -> model.asJson, "responseId" -> parsed.hcursor.get[String]("id").toOption.asJson),
+                              PerceptionRoutes.dispatchRecordFor(body, dispatchLedger.get())))
                             complete(Json.obj(
                               "success" -> true.asJson,
                               "provider" -> "openai".asJson,
                               "outputText" -> outputText.asJson,
                               "record" -> record,
+                              "completion" -> completion,
                               "receipt" -> receipt("openai", "sent", model, parsed.hcursor.get[String]("id").toOption),
                             ))
                           case Left(error) =>
@@ -3022,6 +3039,45 @@ object PerceptionRoutes {
       op.hcursor.get[String]("method").toOption.exists(_.equalsIgnoreCase(method)) &&
       op.hcursor.get[String]("path").toOption.contains(path)
     }.flatMap(_.hcursor.get[String]("id").toOption)
+
+  /** The ledger record a body's top-level `dispatchId` names, if it is still held. */
+  def dispatchRecordFor(body: Json, ledger: Vector[Json]): Option[Json] =
+    body.hcursor.get[String]("dispatchId").toOption.filter(_.nonEmpty).flatMap { id =>
+      ledger.find(_.hcursor.get[String]("id").toOption.contains(id))
+    }
+
+  /** The clock of the dispatch a completion completes (RealityEngine_CI#600): the
+    * record its `dispatchId` names, while the ledger still holds it.
+    */
+  def dispatchClockFor(body: Json, ledger: Vector[Json]): Option[Json] =
+    dispatchRecordFor(body, ledger).flatMap(_.hcursor.downField("clock").focus)
+
+  /** The body an Ollama or OpenAI dispatch commits through the completions path.
+    *
+    * With a ledger record, the commit names it by a top-level `dispatchId`, so
+    * the completion's causedBy is the dispatch's clock, and carries the record's
+    * own `correlationId` and `envelopeId`, as C++ does (RealityEngine_CI#916,
+    * RealityEngine_Scala#233 item 3). Without one, nothing names a dispatch.
+    */
+  def inPeCommitBody(provider: String, agent: String, sourceMappingId: String, values: Json,
+                     metadata: Json, record: Option[Json]): Json = {
+    val linked = record.toList.flatMap { r =>
+      val c = r.hcursor
+      List(
+        "dispatchId"    -> c.get[String]("id").toOption.asJson,
+        "correlationId" -> c.get[String]("correlationId").toOption.getOrElse("").asJson,
+        "envelopeId"    -> c.get[String]("envelopeId").toOption.getOrElse("").asJson,
+      )
+    }
+    Json.obj((List(
+      "provider" -> provider.asJson,
+      "agent" -> agent.asJson,
+      "sourceMappingId" -> sourceMappingId.asJson,
+    ) ++ linked ++ List(
+      "values" -> values,
+      "metadata" -> metadata,
+    )): _*)
+  }
 
   /** PATCH /api/dispatch/records/:id, as settled 3-of-3 (SURFACE_SPEC.md,
     * "Dispatch surface shapes"): status, error, clearError, attempts or
