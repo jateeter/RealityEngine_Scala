@@ -599,6 +599,8 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
         "compact JWT string" -> Json.obj("dispatch" -> Json.obj("note" -> "eyJhbGciOiJFZDI1NTE5In0.eyJzdWIiOiJhIn0.c2ln".asJson)),
         "Bearer string" -> Json.obj("dispatch" -> Json.obj("note" -> "Bearer leaked-value".asJson)),
         "sig=jwt; string" -> Json.obj("dispatch" -> Json.obj("note" -> "sig=jwt; jwt=\"abc\"".asJson)),
+        "ASCII uppercase TOKEN" -> Json.obj("dispatch" -> Json.obj("TOKEN" -> "secret".asJson)),
+        "ASCII uppercase SIG=JWT;" -> Json.obj("dispatch" -> Json.obj("note" -> "SIG=JWT; jwt=\"abc\"".asJson)),
       )
       for ((label, ext) <- cases) {
         val rpc = Json.obj(
@@ -617,6 +619,32 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
         withClue(s"V-X2 case '$label': ") {
           st shouldBe 400
           body.hcursor.downField("error").get[String]("message").toOption shouldBe Some("token_in_extension_forbidden")
+        }
+      }
+
+      // CI#1270: ASCII-only case folding — non-ASCII Kelvin sign (U+212A) and
+      // Turkish dotted-I (U+0130) must NOT fold into forbidden ASCII keys/snippets.
+      val allowedNonAscii: Seq[(String, Json)] = Seq(
+        "Kelvin sign toKen" -> Json.obj("dispatch" -> Json.obj("dispatchId" -> "d-vx2-u1".asJson, "to\u212Aen" -> "not-a-credential".asJson)),
+        "Kelvin sign Kty+d" -> Json.obj("dispatch" -> Json.obj("dispatchId" -> "d-vx2-u2".asJson, "jwk" -> Json.obj("\u212Aty" -> "OKP".asJson, "d" -> "not-a-jwk".asJson))),
+        "Turkish dotted-I key and string" -> Json.obj("dispatch" -> Json.obj("dispatchId" -> "d-vx2-u3".asJson, "author\u0130zation" -> "s\u0130g=jwt; note".asJson)),
+      )
+      for ((label, ext) <- allowedNonAscii) {
+        val rpc = Json.obj(
+          "jsonrpc" -> "2.0".asJson,
+          "id" -> s"rpc-vx2-u-$label".asJson,
+          "method" -> "message/send".asJson,
+          "params" -> Json.obj(
+            "message" -> Json.obj(
+              "messageId" -> s"m-vx2-u-$label".asJson,
+              "contextId" -> "s-vx2-u".asJson,
+              "metadata" -> Json.obj(ExtensionUri -> ext),
+            ),
+          ),
+        )
+        val (st, _) = svc.handleRpc(headers, rpc)
+        withClue(s"V-X2 ASCII-only folding allows '$label': ") {
+          st shouldBe 200
         }
       }
 

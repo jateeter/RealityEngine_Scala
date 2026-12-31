@@ -1017,9 +1017,21 @@ final class A2AService(
     false
   }
 
+  /** Fold ASCII A-Z to a-z only; leave all non-ASCII codepoints untouched (CI#1270). */
+  private def asciiLower(s: String): String = {
+    val sb = new StringBuilder(s.length)
+    var i = 0
+    while (i < s.length) {
+      val c = s.charAt(i)
+      sb.append(if (c >= 'A' && c <= 'Z') (c + 32).toChar else c)
+      i += 1
+    }
+    sb.toString()
+  }
+
   private def stringLeaksCredential(s: String): Boolean = {
     if (containsCompactJwt(s)) return true
-    val low = s.toLowerCase
+    val low = asciiLower(s)
     low.contains("bearer ") || low.contains("sig=jwt;")
   }
 
@@ -1032,7 +1044,7 @@ final class A2AService(
     obj =>
       (obj.contains("kty") && obj.contains("d")) ||
         obj.toIterable.exists { case (k, v) =>
-          ForbiddenExtensionKeys.contains(k.toLowerCase) || containsForbiddenTokenKey(v)
+          ForbiddenExtensionKeys.contains(asciiLower(k)) || containsForbiddenTokenKey(v)
         },
   )
 
