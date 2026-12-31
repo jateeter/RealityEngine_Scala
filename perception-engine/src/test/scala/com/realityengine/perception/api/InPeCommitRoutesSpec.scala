@@ -32,7 +32,8 @@ class InPeCommitRoutesSpec extends AnyWordSpec with Matchers with ScalatestRoute
     val cfg = tmp.resolve("integrations.json")
     Files.writeString(cfg,
       """{"sourceMappings":[{"id":"agent-completion-risk","sensorIdTemplate":"agent.{agent}.completion",
-        |"region":{"offset":0,"length":1},"extract":{"type":"json","pointers":["/risk"]}}]}""".stripMargin)
+        |"region":{"offset":0,"length":1},"extract":{"type":"json","pointers":["/risk"]}},
+        |{"id":"no-region","sensorId":"agent.undeclared.completion","extract":{"type":"json","pointers":["/risk"]}}]}""".stripMargin)
     val r = new PerceptionRoutes(
       engine = new PerceptionEngine(16),
       store = new SourceStore(tmp.resolve("sources.json").toString),
@@ -83,6 +84,21 @@ class InPeCommitRoutesSpec extends AnyWordSpec with Matchers with ScalatestRoute
           status shouldBe StatusCodes.NotFound
           responseAs[String] should include("Unknown sourceMappingId")
         }
+    }
+
+    "fail the dispatch when the commit would write nothing, as C++ ingest_signal refuses it" in {
+      val (_, routes, _) = build()
+      for (route <- Seq("ollama", "openai")) {
+        post(s"/api/integrations/$route/dispatch", """{"dispatchId":"dispatch-1","values":[]}""") ~> routes ~> check {
+          status shouldBe StatusCodes.BadGateway
+          responseAs[String] should include("non-empty")
+        }
+        post(s"/api/integrations/$route/dispatch",
+          """{"dispatchId":"dispatch-1","sourceMappingId":"no-region","values":[0.5]}""") ~> routes ~> check {
+          status shouldBe StatusCodes.BadGateway
+          responseAs[String] should include("no sensor agent.undeclared.completion")
+        }
+      }
     }
 
     "refuse a named record the ledger does not hold even when OpenAI is given its own input" in {

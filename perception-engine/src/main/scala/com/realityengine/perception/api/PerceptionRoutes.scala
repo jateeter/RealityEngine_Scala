@@ -717,6 +717,15 @@ class PerceptionRoutes(
       values <- committedValues(body, content, mapping)
       commit  = PerceptionRoutes.inPeCommitBody(provider, agentId, sourceMappingId, values, metadata, record)
       target <- resolve(commit).left.map(e => s"completion ingest failed: $e")
+      // Refused as C++ ingest_signal refuses them, before anything is written or
+      // broadcast: no values, or no sensor to write them to (no region to declare
+      // one at, and none declared under that sensorId). ingestResolved does not
+      // report either, so the commit read as made when nothing was.
+      _ <- Either.cond(target.values.nonEmpty, (), "completion ingest failed: values must be a non-empty array")
+      _ <- Either.cond(target.region.isDefined || engine.getSources.exists {
+             case s: com.realityengine.perception.models.SensorSourceConfig => s.sensorId == target.sensorId
+             case _ => false
+           }, (), s"completion ingest failed: no sensor ${target.sensorId} and no region to declare it at")
     } yield {
       val (ingested, completion) = commitWithClock(commit, target, record.flatMap(_.hcursor.downField("clock").focus))
       (true, ingested, completion)
