@@ -1945,7 +1945,10 @@ class PerceptionRoutes(
         val model           = body.hcursor.get[String]("model").getOrElse(ollamaModel)
         val sourceMappingId = body.hcursor.get[String]("sourceMappingId").getOrElse(ollamaCompletionSourceMappingId)
         val mapping         = sourceMappings.get(sourceMappingId)
-        val agentId         = body.hcursor.get[String]("agentId").orElse(body.hcursor.get[String]("agent")).getOrElse("ollama")
+        val agentId         = PerceptionRoutes.completionAgent(dispatchRecord, body, "ollama")
+        if (sourceMappingId.nonEmpty && mapping.isEmpty)
+          complete(StatusCodes.NotFound -> Json.obj("error" -> s"""Unknown sourceMappingId "$sourceMappingId"""".asJson))
+        else {
         val supportsStructured = ollamaSupportsStructuredOutput(model)
         val formatJson = body.hcursor.get[Boolean]("formatJson").getOrElse(supportsStructured)
         // No `format` to constrain the reply: say what it must contain, in the prompt.
@@ -2002,6 +2005,7 @@ class PerceptionRoutes(
           complete(StatusCodes.ServiceUnavailable -> Json.obj("error" -> e.getMessage.asJson))
         }
         }
+        }
       } }
     },
 
@@ -2044,17 +2048,14 @@ class PerceptionRoutes(
           case Right((maybeDispatchId, maybeInput)) =>
             // The record the request names (dispatchId, or its `id` alias, trimmed),
             // which the in-PE commit names in turn (RealityEngine_CI#916).
+            // One snapshot, taken before the provider is asked, serves both the input
+            // and the commit; a named record the ledger does not hold is refused
+            // even when the body brings its own input, as C++ refuses it.
             val dispatchRecord = maybeDispatchId.flatMap(id =>
               dispatchLedger.get().find(_.hcursor.get[String]("id").toOption.contains(id)))
-            val resolvedInput: Either[String, String] = maybeInput match {
-              case Some(nonEmpty) => Right(nonEmpty)
-              case None =>
-                val dispatchId = maybeDispatchId.get
-                dispatchLedger.get().find(_.hcursor.get[String]("id").toOption.contains(dispatchId)) match {
-                  case None         => Left("Dispatch record not found")
-                  case Some(record) => Right(record.noSpaces)
-                }
-            }
+            val resolvedInput: Either[String, String] =
+              if (maybeDispatchId.isDefined && dispatchRecord.isEmpty) Left("Dispatch record not found")
+              else Right(maybeInput.getOrElse(dispatchRecord.get.noSpaces))
             resolvedInput match {
               case Left(notFound) =>
                 complete(StatusCodes.NotFound -> Json.obj("error" -> notFound.asJson))
@@ -2062,7 +2063,10 @@ class PerceptionRoutes(
                 val model           = body.hcursor.get[String]("model").getOrElse(openAiModel)
                 val sourceMappingId = body.hcursor.get[String]("sourceMappingId").getOrElse(openAiCompletionSourceMappingId)
                 val mapping         = sourceMappings.get(sourceMappingId)
-                val agentId         = body.hcursor.get[String]("agentId").orElse(body.hcursor.get[String]("agent")).getOrElse("openai")
+                val agentId         = PerceptionRoutes.completionAgent(dispatchRecord, body, "openai")
+                if (sourceMappingId.nonEmpty && mapping.isEmpty)
+                  complete(StatusCodes.NotFound -> Json.obj("error" -> s"""Unknown sourceMappingId "$sourceMappingId"""".asJson))
+                else {
                 val reqBody = PerceptionRoutes.openAiPayload(
                   body, model, input, sourceMappingId, agentId,
                   textFormat = openAiTextFormat(mapping),
@@ -2115,6 +2119,7 @@ class PerceptionRoutes(
                   }
                 } catch { case e: Exception =>
                   complete(StatusCodes.ServiceUnavailable -> Json.obj("error" -> e.getMessage.asJson))
+                }
                 }
             }
         }
@@ -3107,6 +3112,18 @@ object PerceptionRoutes {
     body.hcursor.get[String]("dispatchId").toOption.filter(_.nonEmpty)
       .flatMap(id => ledger.find(_.hcursor.get[String]("id").toOption.contains(id)))
       .flatMap(_.hcursor.downField("clock").focus)
+
+  /** The agent a dispatch's completion is committed for: the dispatch record's
+    * `target` when the request names a record, else the provider, as C++ reads
+    * it; the mapping's `sensorIdTemplate` puts the agent in the sensor id, so a
+    * record for `nurse` writes `agent.nurse.completion`, never the provider's.
+    * A request with no record keeps this route's own agent/agentId fields.
+    */
+  def completionAgent(record: Option[Json], body: Json, provider: String): String =
+    record match {
+      case Some(r) => r.hcursor.get[String]("target").toOption.filter(_.nonEmpty).getOrElse(provider)
+      case None    => body.hcursor.get[String]("agentId").orElse(body.hcursor.get[String]("agent")).getOrElse(provider)
+    }
 
   /** A caller's completion values, read as C++ `validate_completion_values_array`
     * reads them: an array of finite numbers, booleans (1, 0) or numeric strings.

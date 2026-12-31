@@ -31,7 +31,7 @@ class InPeCommitRoutesSpec extends AnyWordSpec with Matchers with ScalatestRoute
     val tmp = Files.createTempDirectory("pe-in-pe-commit-routes-")
     val cfg = tmp.resolve("integrations.json")
     Files.writeString(cfg,
-      """{"sourceMappings":[{"id":"agent-completion-risk","sensorId":"agent.nurse.completion",
+      """{"sourceMappings":[{"id":"agent-completion-risk","sensorIdTemplate":"agent.{agent}.completion",
         |"region":{"offset":0,"length":1},"extract":{"type":"json","pointers":["/risk"]}}]}""".stripMargin)
     val r = new PerceptionRoutes(
       engine = new PerceptionEngine(16),
@@ -69,7 +69,26 @@ class InPeCommitRoutesSpec extends AnyWordSpec with Matchers with ScalatestRoute
             clock.hcursor.get[Long]("lamport").toOption.get
           completion.get[String]("correlationId") shouldBe Right("c-1")
           c.downField("record").downField("body").get[Vector[Double]]("values") shouldBe Right(Vector(0.5))
+          // The record's target names the sensor, as on C++, not the provider.
+          c.downField("record").get[String]("sensorId") shouldBe Right("agent.nurse.completion")
         }
+      }
+    }
+
+    "refuse an unknown source mapping, 404, before the provider and whatever commitCompletion says" in {
+      val (_, routes, _) = build()
+      for (route <- Seq("ollama", "openai"); commit <- Seq("true", "false"))
+        post(s"/api/integrations/$route/dispatch",
+          s"""{"dispatchId":"dispatch-1","sourceMappingId":"nope","commitCompletion":$commit}""") ~> routes ~> check {
+          status shouldBe StatusCodes.NotFound
+          responseAs[String] should include("Unknown sourceMappingId")
+        }
+    }
+
+    "refuse a named record the ledger does not hold even when OpenAI is given its own input" in {
+      val (_, routes, _) = build()
+      post("/api/integrations/openai/dispatch", """{"dispatchId":"missing","input":"classify","values":[0.5]}""") ~> routes ~> check {
+        status shouldBe StatusCodes.NotFound
       }
     }
 
