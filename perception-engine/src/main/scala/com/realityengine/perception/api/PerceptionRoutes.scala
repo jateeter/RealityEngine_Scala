@@ -46,7 +46,15 @@ class PerceptionRoutes(
   // active one on C++ and LSP — the same corpus presenting different stimulus
   // per runtime (RealityEngine_CI corpus parity sweep, 2026-08-19).
   activateOnLoad: Boolean = false,
+  // The integrations configuration file, else INTEGRATIONS_CONFIG, else
+  // config/integrations.json; and the outbound HTTP backend, else the lane's.
+  // Both default to what a running PE uses; a test names its own (#916).
+  integrationsConfig: Option[String] = None,
+  outboundBackend: Option[SttpBackend[Identity, Any]] = None,
 )(implicit system: ActorSystem, mat: Materializer, ec: ExecutionContext) {
+
+  private val integrationsConfigPath =
+    integrationsConfig.getOrElse(sys.env.getOrElse("INTEGRATIONS_CONFIG", "config/integrations.json"))
 
   // Blocking sttp backend runs on calling thread (routes are already on a
   // dedicated blocking dispatcher when needed — see doPush).
@@ -84,7 +92,7 @@ class PerceptionRoutes(
   // this instance's certificate; nothing changes with the lane off.
   // Every outbound call to an internal peer carries the participant clock (#600).
   private val sttpBackend = com.realityengine.perception.clock.ParticipantClock.backend(
-    HttpURLConnectionBackend(customizeConnection = com.realityengine.tls.LaneTls.customizeConnection),
+    outboundBackend.getOrElse(HttpURLConnectionBackend(customizeConnection = com.realityengine.tls.LaneTls.customizeConnection)),
     com.realityengine.tls.LaneTls.isInternalHost)
 
   // The frame starter (SURFACE_SPEC "Frame starter", #972); its role at boot
@@ -500,7 +508,7 @@ class PerceptionRoutes(
   // ── ACP / OpenClaw settings, with C++'s precedence: built-in default, then
   // the acp integration entry of INTEGRATIONS_CONFIG, then the environment. ──
   private val acpEntry: Json = try {
-    val src = scala.io.Source.fromFile(sys.env.getOrElse("INTEGRATIONS_CONFIG", "config/integrations.json"))
+    val src = scala.io.Source.fromFile(integrationsConfigPath)
     val text = try src.mkString finally src.close()
     io.circe.parser.parse(text).toOption
       .flatMap(_.hcursor.downField("integrations").as[Vector[Json]].toOption)
@@ -552,7 +560,7 @@ class PerceptionRoutes(
   // contract). None configured allows nothing. This runtime used a hand-written
   // OpenAI-shaped list, most of which localAIStack does not serve.
   private val (localAiAllowedOps: Vector[Json], localAiAllowedSource: Option[String]) = {
-    val cfgPath = sys.env.getOrElse("INTEGRATIONS_CONFIG", "config/integrations.json")
+    val cfgPath = integrationsConfigPath
     try {
       val src  = scala.io.Source.fromFile(cfgPath)
       val text = try src.mkString finally src.close()
@@ -569,7 +577,7 @@ class PerceptionRoutes(
 
   private val sourceMappings: scala.collection.concurrent.TrieMap[String, Json] = {
     val m       = new scala.collection.concurrent.TrieMap[String, Json]()
-    val cfgPath = sys.env.getOrElse("INTEGRATIONS_CONFIG", "config/integrations.json")
+    val cfgPath = integrationsConfigPath
     try {
       val src  = scala.io.Source.fromFile(cfgPath)
       val text = try src.mkString finally src.close()
@@ -683,6 +691,10 @@ class PerceptionRoutes(
     (record, reply)
   }
 
+  /** Holds a dispatch record in the ledger, as trigger dispatch does. For tests. */
+  private[api] def holdDispatchRecord(record: Json): Unit =
+    dispatchLedger.updateAndGet(l => (l :+ record).takeRight(dispatchLedgerLimit))
+
   /** An in-PE Ollama or OpenAI commit (RealityEngine_CI#916), as C++ makes it.
     *
     * Only when the body asks (commitCompletion, default true) and a mapping
@@ -756,7 +768,7 @@ class PerceptionRoutes(
     * whether the file loaded (with its error when it did not).
     */
   private lazy val configuredIntegrations: (Boolean, Option[String], Vector[Json]) = {
-    val cfgPath = sys.env.getOrElse("INTEGRATIONS_CONFIG", "config/integrations.json")
+    val cfgPath = integrationsConfigPath
     try {
       val src  = scala.io.Source.fromFile(cfgPath)
       val text = try src.mkString finally src.close()
@@ -796,7 +808,7 @@ class PerceptionRoutes(
     }
     Json.obj(
       "loaded"             -> loaded.asJson,
-      "path"               -> sys.env.getOrElse("INTEGRATIONS_CONFIG", "config/integrations.json").asJson,
+      "path"               -> integrationsConfigPath.asJson,
       "error"              -> error.fold(Json.Null)(Json.fromString),
       "integrationCount"   -> integrations.size.asJson,
       "sourceMappingCount" -> mappings.size.asJson,
@@ -922,7 +934,7 @@ class PerceptionRoutes(
     * through the mapping (RealityEngine_CI#916).
     */
   private def committedValues(body: Json, content: Json, mapping: Option[Json]): Either[String, Json] =
-    body.hcursor.downField("values").focus match {
+    body.hcursor.downField("values").focus.filter(_.isArray) match {
       case Some(values) => PerceptionRoutes.validateCompletionValues(values).map(_.asJson)
       case None         => completionValuesFromContent(content, mapping).map(_.asJson)
     }
@@ -1921,6 +1933,15 @@ class PerceptionRoutes(
     },
     path("api" / "integrations" / "ollama" / "dispatch") {
       post { entity(as[Json]) { body =>
+        // The record the request names (dispatchId, or its id alias), taken before
+        // the provider is asked, as C++ snapshots it: a slow model must not let the
+        // ledger ring evict it and commit without its clock (RealityEngine_CI#916).
+        val requestedId = body.hcursor.get[String]("dispatchId").toOption
+          .orElse(body.hcursor.get[String]("id").toOption).map(_.trim).filter(_.nonEmpty)
+        val dispatchRecord = PerceptionRoutes.dispatchRecordFor(body, dispatchLedger.get())
+        if (requestedId.isDefined && dispatchRecord.isEmpty)
+          complete(StatusCodes.NotFound -> Json.obj("error" -> "Dispatch record not found".asJson))
+        else {
         val model           = body.hcursor.get[String]("model").getOrElse(ollamaModel)
         val sourceMappingId = body.hcursor.get[String]("sourceMappingId").getOrElse(ollamaCompletionSourceMappingId)
         val mapping         = sourceMappings.get(sourceMappingId)
@@ -1955,7 +1976,7 @@ class PerceptionRoutes(
             val cJson   = io.circe.parser.parse(content).toOption.getOrElse(Json.Null)
             commitDispatchCompletion("ollama", agentId, sourceMappingId, body, cJson, mapping,
                 Json.obj("model" -> model.asJson, "content" -> content.asJson),
-                PerceptionRoutes.dispatchRecordFor(body, dispatchLedger.get())) match {
+                dispatchRecord) match {
               case Right((committed, record, completion)) =>
                 complete(Json.obj(
                   "success" -> true.asJson,
@@ -1979,6 +2000,7 @@ class PerceptionRoutes(
           }
         } catch { case e: Exception =>
           complete(StatusCodes.ServiceUnavailable -> Json.obj("error" -> e.getMessage.asJson))
+        }
         }
       } }
     },
@@ -3095,7 +3117,7 @@ object PerceptionRoutes {
         acc.flatMap { out =>
           val n = item.asNumber.map(_.toDouble)
             .orElse(item.asBoolean.map(b => if (b) 1.0 else 0.0))
-            .orElse(item.asString.map(_.dropWhile(_.isWhitespace)).filter(_.matches("[+-]?(\\d+\\.?\\d*|\\.\\d+)([eE][+-]?\\d+)?")).flatMap(_.toDoubleOption))
+            .orElse(item.asString.map(_.dropWhile(_.isWhitespace)).filter(_.matches("[+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?")).flatMap(_.toDoubleOption))
           n.filter(d => !d.isNaN && !d.isInfinite).map(out :+ _)
             .toRight("provider completion value is not a finite number")
         }
