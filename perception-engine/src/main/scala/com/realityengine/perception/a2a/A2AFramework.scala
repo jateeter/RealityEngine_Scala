@@ -966,16 +966,64 @@ final class A2AService(
     entry
   }
 
+  private val ForbiddenExtensionKeys: Set[String] = Set(
+    "token", "bearertoken", "bearer_token", "bearer-token",
+    "accesstoken", "access_token", "access-token", "authorization",
+    "aauthtoken", "aauth_token", "aauth-token",
+    "aauthaccess", "aauth_access", "aauth-access",
+    "signature-key", "signaturekey", "signature_key",
+    "signature-input", "signatureinput", "signature_input",
+    "privatekey", "private_key",
+  )
+
+  private def isWordAscii(c: Char): Boolean =
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+
+  private def isB64uAscii(c: Char): Boolean = isWordAscii(c) || c == '-'
+
+  private def containsCompactJwt(s: String): Boolean = {
+    val n = s.length
+    var i = 0
+    while (i + 7 < n) {
+      if (s.charAt(i) == 'e' && s.charAt(i + 1) == 'y' && s.charAt(i + 2) == 'J' &&
+          (i == 0 || !isWordAscii(s.charAt(i - 1)))) {
+        var p = i + 3
+        val p1 = p
+        while (p < n && isB64uAscii(s.charAt(p))) p += 1
+        if (p > p1 && p < n && s.charAt(p) == '.') {
+          p += 1
+          val p2 = p
+          while (p < n && isB64uAscii(s.charAt(p))) p += 1
+          if (p > p2 && p < n && s.charAt(p) == '.') {
+            p += 1
+            val p3 = p
+            while (p < n && isB64uAscii(s.charAt(p))) p += 1
+            if (p > p3 && (p == n || !isB64uAscii(s.charAt(p)))) return true
+          }
+        }
+      }
+      i += 1
+    }
+    false
+  }
+
+  private def stringLeaksCredential(s: String): Boolean = {
+    if (containsCompactJwt(s)) return true
+    val low = s.toLowerCase
+    low.contains("bearer ") || low.contains("sig=jwt;")
+  }
+
   private def containsForbiddenTokenKey(node: Json): Boolean = node.fold(
     false,
     _ => false,
     _ => false,
-    _ => false,
+    stringLeaksCredential,
     _.exists(containsForbiddenTokenKey),
-    _.toIterable.exists { case (k, v) =>
-      val kl = k.toLowerCase
-      kl == "token" || kl == "bearertoken" || kl == "accesstoken" || kl == "authorization" || containsForbiddenTokenKey(v)
-    },
+    obj =>
+      (obj.contains("kty") && obj.contains("d")) ||
+        obj.toIterable.exists { case (k, v) =>
+          ForbiddenExtensionKeys.contains(k.toLowerCase) || containsForbiddenTokenKey(v)
+        },
   )
 
   private def jsonRpcError(id: Json, code: Int, message: String, data: Option[Json] = None): Json = {
