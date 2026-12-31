@@ -27,7 +27,7 @@ class InPeCommitRoutesSpec extends AnyWordSpec with Matchers with ScalatestRoute
     .whenRequestMatches(_.uri.path.endsWith(List("responses")))
     .thenRespond("""{"id":"resp_1","status":"completed","output_text":"{\"risk\": 0.8}"}""")
 
-  private def build(): (PerceptionRoutes, Route, Json) = {
+  private def build(engine: PerceptionEngine = new PerceptionEngine(16)): (PerceptionRoutes, Route, Json) = {
     val tmp = Files.createTempDirectory("pe-in-pe-commit-routes-")
     val cfg = tmp.resolve("integrations.json")
     Files.writeString(cfg,
@@ -35,7 +35,7 @@ class InPeCommitRoutesSpec extends AnyWordSpec with Matchers with ScalatestRoute
         |"region":{"offset":0,"length":1},"extract":{"type":"json","pointers":["/risk"]}},
         |{"id":"no-region","sensorId":"agent.undeclared.completion","extract":{"type":"json","pointers":["/risk"]}}]}""".stripMargin)
     val r = new PerceptionRoutes(
-      engine = new PerceptionEngine(16),
+      engine = engine,
       store = new SourceStore(tmp.resolve("sources.json").toString),
       broadcastActor = system.deadLetters,
       realityEngineUrl = "https://127.0.0.1:1",
@@ -99,6 +99,19 @@ class InPeCommitRoutesSpec extends AnyWordSpec with Matchers with ScalatestRoute
           responseAs[String] should include("no sensor agent.undeclared.completion")
         }
       }
+    }
+
+    "fail the dispatch when another kind of source holds the sensor's id, so nothing was written" in {
+      import com.realityengine.perception.models.{Region, SimPattern, SimulatedSourceConfig}
+      val engine = new PerceptionEngine(16)
+      engine.addSource(SimulatedSourceConfig("agent.nurse.completion", "squatter", Region(0, 1), active = true,
+        SimPattern.Sine, 1.0, 1.0, 0.0))
+      val (_, routes, _) = build(engine)
+      for (route <- Seq("ollama", "openai"))
+        post(s"/api/integrations/$route/dispatch", """{"dispatchId":"dispatch-1","values":[0.5]}""") ~> routes ~> check {
+          status shouldBe StatusCodes.BadGateway
+          responseAs[String] should include("was not written")
+        }
     }
 
     "refuse a named record the ledger does not hold even when OpenAI is given its own input" in {

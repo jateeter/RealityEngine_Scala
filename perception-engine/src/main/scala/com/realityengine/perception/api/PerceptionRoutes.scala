@@ -678,10 +678,14 @@ class PerceptionRoutes(
     * the dispatch's clock: the completions route looks it up by the body's
     * dispatchId; an in-PE commit already holds the record it resolved.
     */
-  private def commitWithClock(body: Json, target: CompletionResolution.Target, own: Option[Json]): (Json, Json) = {
+  private def commitWithClock(body: Json, target: CompletionResolution.Target, own: Option[Json]): (Json, Json) =
+    commitWithClockWritten(body, target, own, requireWritten = false).getOrElse((Json.Null, Json.Null))
+
+  private def commitWithClockWritten(body: Json, target: CompletionResolution.Target, own: Option[Json],
+                                     requireWritten: Boolean): Option[(Json, Json)] = {
     val causedBy        = com.realityengine.perception.clock.ParticipantClock.causedBy(own, body.hcursor.downField("causedBy").focus)
     val completionClock = com.realityengine.perception.clock.ParticipantClock.event()
-    val record          = ingestResolved(body, target, Some(completionClock -> causedBy))
+    ingestResolvedWritten(body, target, Some(completionClock -> causedBy), requireWritten).map { record =>
     val source = engine.getSource(target.sensorId)
       .map(s => engine.reported(s).asJson).getOrElse(Json.Null)
     val reply = CompletionResolution.envelope(body, target, source, System.currentTimeMillis())
@@ -689,6 +693,7 @@ class PerceptionRoutes(
       .withFocus(_.mapObject(_.add("clock", completionClock).add("causedBy", causedBy)))
       .top.getOrElse(Json.Null)
     (record, reply)
+    }
   }
 
   /** Holds a dispatch record in the ledger, as trigger dispatch does. For tests. */
@@ -726,14 +731,26 @@ class PerceptionRoutes(
              case s: com.realityengine.perception.models.SensorSourceConfig => s.sensorId == target.sensorId
              case _ => false
            }, (), s"completion ingest failed: no sensor ${target.sensorId} and no region to declare it at")
+      written <- commitWithClockWritten(commit, target, record.flatMap(_.hcursor.downField("clock").focus), requireWritten = true)
+                   .toRight(s"completion ingest failed: sensor ${target.sensorId} was not written (another source holds that id)")
     } yield {
-      val (ingested, completion) = commitWithClock(commit, target, record.flatMap(_.hcursor.downField("clock").focus))
+      val (ingested, completion) = written
       (true, ingested, completion)
     }
   }
 
   private def ingestResolved(body: Json, t: CompletionResolution.Target,
-                             clocks: Option[(Json, Json)] = None): Json = {
+                             clocks: Option[(Json, Json)] = None): Json =
+    ingestResolvedWritten(body, t, clocks, requireWritten = false).getOrElse(Json.Null)
+
+  /** ingestResolved, answering None, before anything is broadcast, when
+    * `requireWritten` and the sensor update did not land (a non-sensor source
+    * holds the id, so nothing was declared or written). The in-PE commits ask
+    * for it, so a commit that wrote nothing fails the dispatch as on C++ (#916);
+    * the completions route keeps its behaviour, which #233 covers.
+    */
+  private def ingestResolvedWritten(body: Json, t: CompletionResolution.Target,
+                                    clocks: Option[(Json, Json)], requireWritten: Boolean): Option[Json] = {
     val CompletionResolution.Target(smId, provider, _, sensorId, name, region, values, ttl) = t
 
     // Declare the sensor source at the resolved region. Idempotent, and
@@ -755,7 +772,8 @@ class PerceptionRoutes(
       ))
     }
 
-    engine.updateSensorValue(sensorId, values)
+    val written = engine.updateSensorValue(sensorId, values)
+    if (requireWritten && !written) return None
     val ts     = System.currentTimeMillis()
     val record = Json.obj(
       "id"              -> s"compl-$ts".asJson,
@@ -770,7 +788,7 @@ class PerceptionRoutes(
     // record key set is 3-of-3 (SURFACE_SPEC.md, Dispatch surface shapes).
     val event = Json.obj("type" -> "agent.completion.received".asJson, "record" -> record)
     broadcast(clocks.fold(event) { case (clock, causedBy) => event.mapObject(_.add("clock", clock).add("causedBy", causedBy)) })
-    record
+    Some(record)
   }
 
   /** The configured integrations, `{id, kind, enabled}` in file order, and
