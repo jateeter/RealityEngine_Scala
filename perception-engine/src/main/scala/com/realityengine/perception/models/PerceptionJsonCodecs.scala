@@ -108,19 +108,23 @@ object PerceptionJsonCodecs {
       "lastUpdated" -> src.lastUpdated.asJson,
       "ttlMs"       -> src.ttlMs.asJson,
     ).deepMerge(src.origin.fold(Json.obj())(o => Json.obj("origin" -> o.asJson)))
+      .deepMerge(src.originInstance.fold(Json.obj())(oi => Json.obj("originInstance" -> oi.asJson)))
+      .deepMerge(if (src.foreignOrigin) Json.obj("foreignOrigin" -> true.asJson) else Json.obj())
 
   implicit val decodeSensorSourceConfig: Decoder[SensorSourceConfig] = (c: HCursor) =>
     for {
-      id          <- c.getOrElse[String]("id")("")
-      name        <- c.getOrElse[String]("name")("source")
-      region      <- c.get[Region]("region")
-      active      <- c.getOrElse[Boolean]("active")(true)
-      sensorId    <- c.get[String]("sensorId")
-      lastValue   <- c.getOrElse[Vector[Double]]("lastValue")(Vector.empty)
-      lastUpdated <- c.getOrElse[Option[Long]]("lastUpdated")(None)
-      ttlMs       <- c.getOrElse[Long]("ttlMs")(5000L)
-      origin      <- c.getOrElse[Option[String]]("origin")(None)
-    } yield SensorSourceConfig(id, name, region, active, sensorId, lastValue, lastUpdated, ttlMs, origin)
+      id             <- c.getOrElse[String]("id")("")
+      name           <- c.getOrElse[String]("name")("source")
+      region         <- c.get[Region]("region")
+      active         <- c.getOrElse[Boolean]("active")(true)
+      sensorId       <- c.get[String]("sensorId")
+      lastValue      <- c.getOrElse[Vector[Double]]("lastValue")(Vector.empty)
+      lastUpdated    <- c.getOrElse[Option[Long]]("lastUpdated")(None)
+      ttlMs          <- c.getOrElse[Long]("ttlMs")(5000L)
+      origin         <- c.getOrElse[Option[String]]("origin")(None)
+      originInstance <- c.getOrElse[Option[String]]("originInstance")(None)
+      foreignOrigin  <- c.getOrElse[Boolean]("foreignOrigin")(false)
+    } yield SensorSourceConfig(id, name, region, active, sensorId, lastValue, lastUpdated, ttlMs, origin, originInstance, foreignOrigin)
 
   // ── SourceConfig (discriminated union) ───────────────────────────────────
 

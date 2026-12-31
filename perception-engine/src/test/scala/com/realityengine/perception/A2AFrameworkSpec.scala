@@ -647,5 +647,157 @@ class A2AFrameworkSpec extends AnyWordSpec with Matchers with ScalatestRouteTest
       val (cleanSt, _) = svc.handleRpc(headers, cleanRpc)
       cleanSt shouldBe 200
     }
+
+    "enforce AAUTH-16 foreign-instance Source and frame attribution and isolation (#300)" in {
+      val ownUuid = "11111111-1111-4111-8111-111111111111"
+      val foreignUuidA = "22222222-2222-4222-8222-222222222222"
+      val foreignUrnA = s"urn:uuid:$foreignUuidA"
+      val foreignUuidB = "33333333-3333-4333-8333-333333333333"
+      val foreignUrnB = s"urn:uuid:$foreignUuidB"
+      val preservedInst = "44444444-4444-4444-8444-444444444444"
+
+      val svc = new A2AService(ownUuid, 5700, Map.empty)
+      svc.setPolicy(A2AFramework.defaultPolicy)
+      val pe = new com.realityengine.perception.engine.PerceptionEngine(8)
+
+      // Seed locally owned Source "asset-shared"
+      pe.addSource(com.realityengine.perception.models.SensorSourceConfig(
+        id = "asset-shared",
+        name = "local-asset-shared",
+        region = com.realityengine.perception.models.Region(0, 1),
+        active = true,
+        sensorId = "asset-shared",
+        lastValue = Vector(0.9),
+        lastUpdated = Some(System.currentTimeMillis()),
+        ttlMs = 30000L,
+        origin = Some("localai"),
+      ))
+
+      def makeRpc(id: String, assetId: String, contId: String, gen: Int, frameInst: String, value: Double, reqApproval: Boolean = false): Json =
+        Json.obj(
+          "jsonrpc" -> "2.0".asJson,
+          "id" -> id.asJson,
+          "method" -> "SendMessage".asJson,
+          "params" -> Json.obj(
+            "message" -> Json.obj(
+              "messageId" -> s"m-$id".asJson,
+              "contextId" -> "sess-shared".asJson,
+              "parts" -> Json.arr(Json.obj("data" -> Json.obj("values" -> Json.obj("score" -> value.asJson)))),
+              "metadata" -> Json.obj(
+                ExtensionUri -> Json.obj(
+                  "profile" -> Json.arr("dispatch".asJson, "frame".asJson),
+                  "dispatch" -> Json.obj(
+                    "dispatchId" -> s"disp-$id".asJson,
+                    "sensorId" -> assetId.asJson,
+                    "requiresApproval" -> reqApproval.asJson,
+                  ),
+                  "frame" -> Json.obj(
+                    "assetId" -> assetId.asJson,
+                    "instanceUuid" -> frameInst.asJson,
+                    "continuation" -> Json.obj("continuationId" -> contId.asJson, "generation" -> gen.asJson),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        )
+
+      val commitCb: (Json, Json, com.realityengine.perception.a2a.OriginAttribution) => Unit = (vals, ext, origin) => {
+        pe.registerA2AIngressSource(vals, ext, origin.originInstance, origin.foreignOrigin)
+      }
+
+      // 1. Own-instance ingress
+      val localHdrs = Map("a2a-version" -> "1.0", "a2a-extensions" -> ExtensionUri, "x-aauth-verified" -> "true")
+      val (localSt, localRes) = svc.handleRpc(localHdrs, makeRpc("local-1", "asset-local", "k-1", 1, ownUuid, 0.75), (_, _) => (), (_, _) => (), commitCb)
+      localSt shouldBe 200
+      localRes.hcursor.downField("result").downField("foreignOrigin").focus shouldBe None
+      val localSrc = pe.getSource("asset-local").collect { case s: com.realityengine.perception.models.SensorSourceConfig => s }
+      localSrc.map(_.foreignOrigin) shouldBe Some(false)
+      localSrc.flatMap(_.origin) shouldBe Some("a2a")
+
+      // Record local frame for asset-shared:k-1 without overwriting seeded local Source
+      svc.handleRpc(localHdrs, makeRpc("local-shared", "asset-shared", "k-1", 1, ownUuid, 0.9))._1 shouldBe 200
+
+      // 2. Unverified X-AAuth-Origin-Instance ignored
+      val unvHdrs = Map("a2a-version" -> "1.0", "a2a-extensions" -> ExtensionUri, "x-aauth-origin-instance" -> foreignUrnA)
+      val (unvSt, unvRes) = svc.handleRpc(unvHdrs, makeRpc("unv-1", "asset-unv", "k-unv", 1, ownUuid, 0.5), (_, _) => (), (_, _) => (), commitCb)
+      unvSt shouldBe 200
+      unvRes.hcursor.downField("result").downField("foreignOrigin").focus shouldBe None
+
+      // 3. Verified self-URN treated as own-instance
+      val selfHdrs = Map("a2a-version" -> "1.0", "a2a-extensions" -> ExtensionUri, "x-aauth-verified" -> "true", "x-aauth-origin-instance" -> s"urn:uuid:$ownUuid")
+      val (selfSt, selfRes) = svc.handleRpc(selfHdrs, makeRpc("self-1", "asset-self", "k-self", 1, ownUuid, 0.4), (_, _) => (), (_, _) => (), commitCb)
+      selfSt shouldBe 200
+      selfRes.hcursor.downField("result").downField("foreignOrigin").focus shouldBe None
+
+      // 4. Verified malformed X-AAuth-Origin-Instance refused 400
+      val badHdrs = Map("a2a-version" -> "1.0", "a2a-extensions" -> ExtensionUri, "x-aauth-verified" -> "true", "x-aauth-origin-instance" -> "not-a-valid-urn")
+      val (badSt, badRes) = svc.handleRpc(badHdrs, makeRpc("bad-1", "asset-bad", "k-bad", 1, ownUuid, 0.1), (_, _) => (), (_, _) => (), commitCb)
+      badSt shouldBe 400
+      badRes.hcursor.downField("error").get[String]("message").toOption shouldBe Some("invalid_origin_instance")
+
+      // 5. Verified cross-instance ingress colliding with local asset-shared & k-1
+      val foreignHdrsA = Map(
+        "a2a-version" -> "1.0",
+        "a2a-extensions" -> ExtensionUri,
+        "x-aauth-verified" -> "true",
+        "x-aauth-origin-instance" -> foreignUrnA,
+        "x-aauth-agent-sub" -> "aauth:peer@agents.realityengine.local",
+      )
+      val (fStA, fResA) = svc.handleRpc(foreignHdrsA, makeRpc("foreign-a", "asset-shared", "k-1", 9, preservedInst, 0.2), (_, _) => (), (_, _) => (), commitCb)
+      fStA shouldBe 200
+      val resC = fResA.hcursor.downField("result")
+      resC.get[Boolean]("foreignOrigin").toOption shouldBe Some(true)
+      resC.get[String]("originInstance").toOption shouldBe Some(foreignUrnA)
+      resC.downField("task").get[String]("originInstance").toOption shouldBe Some(foreignUrnA)
+      val artFrame = resC.downField("task").downField("artifacts").downArray.downField("metadata").downField(ExtensionUri).downField("frame")
+      artFrame.get[String]("instanceUuid").toOption shouldBe Some(preservedInst)
+      artFrame.downField("continuation").get[Int]("generation").toOption shouldBe Some(9)
+
+      // Local Source untouched, foreign Source isolated and attributed
+      val stillLocal = pe.getSource("asset-shared").collect { case s: com.realityengine.perception.models.SensorSourceConfig => s }.get
+      stillLocal.foreignOrigin shouldBe false
+      stillLocal.origin shouldBe Some("localai")
+      stillLocal.lastValue shouldBe Vector(0.9)
+
+      val foreignSrcIdA = s"foreign:$foreignUuidA:asset-shared"
+      val foreignSrcA = pe.getSource(foreignSrcIdA).collect { case s: com.realityengine.perception.models.SensorSourceConfig => s }.get
+      foreignSrcA.foreignOrigin shouldBe true
+      foreignSrcA.originInstance shouldBe Some(foreignUrnA)
+      foreignSrcA.origin shouldBe Some(s"a2a.foreign.$foreignUuidA")
+      foreignSrcA.lastValue shouldBe Vector(0.2)
+
+      // Direct ownership conflict refused
+      an[IllegalArgumentException] should be thrownBy {
+        pe.addSource(foreignSrcA.copy(id = "asset-shared"))
+      }
+
+      // Frame isolation
+      val frames = svc.inboundFramesJson()
+      val localFrameRec = frames.hcursor.downField("local:asset-shared:k-1")
+      val foreignFrameRec = frames.hcursor.downField(s"foreign:$foreignUrnA:asset-shared:k-1")
+      localFrameRec.get[String]("ownerInstance").toOption shouldBe Some(ownUuid)
+      localFrameRec.downField("frame").downField("continuation").get[Int]("generation").toOption shouldBe Some(1)
+      foreignFrameRec.get[String]("ownerInstance").toOption shouldBe Some(foreignUrnA)
+      foreignFrameRec.get[String]("originInstance").toOption shouldBe Some(foreignUrnA)
+      foreignFrameRec.downField("frame").get[String]("instanceUuid").toOption shouldBe Some(preservedInst)
+
+      // Foreign ask attribution: preparer is foreign URN, never own UUID
+      val (askSt, askRes) = svc.handleRpc(foreignHdrsA, makeRpc("foreign-ask", "asset-ask", "k-ask", 2, preservedInst, 0.3, reqApproval = true))
+      askSt shouldBe 200
+      val askId = askRes.hcursor.downField("result").get[String]("askId").toOption.get
+      val pending = svc.listAsks(Some("pending")).hcursor.downField("asks").as[Vector[Json]].toOption.get
+      val foreignAsk = pending.find(_.hcursor.get[String]("askId").toOption.contains(askId)).get
+      foreignAsk.hcursor.get[String]("preparer").toOption shouldBe Some(foreignUrnA)
+      foreignAsk.hcursor.get[String]("originInstance").toOption shouldBe Some(foreignUrnA)
+      foreignAsk.hcursor.get[Boolean]("foreignOrigin").toOption shouldBe Some(true)
+
+      // Second distinct foreign instance isolated
+      val foreignHdrsB = Map("a2a-version" -> "1.0", "a2a-extensions" -> ExtensionUri, "x-aauth-verified" -> "true", "x-aauth-origin-instance" -> foreignUrnB)
+      val (fStB, _) = svc.handleRpc(foreignHdrsB, makeRpc("foreign-b", "asset-shared", "k-1", 12, foreignUuidB, 0.6), (_, _) => (), (_, _) => (), commitCb)
+      fStB shouldBe 200
+      pe.getSource(s"foreign:$foreignUuidB:asset-shared") shouldBe defined
+      pe.getSource(foreignSrcIdA).collect { case s: com.realityengine.perception.models.SensorSourceConfig => s.lastValue } shouldBe Some(Vector(0.2))
+    }
   }
 }
